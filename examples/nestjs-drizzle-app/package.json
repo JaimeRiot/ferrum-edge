@@ -1,0 +1,27 @@
+{
+  "name": "@ferrum-edge/example-nestjs-drizzle",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "bench": "node dist/bench-real.js"
+  },
+  "dependencies": {
+    "@ferrum-edge/cli": "workspace:*",
+    "@ferrum-edge/core": "workspace:*",
+    "@ferrum-edge/nestjs": "workspace:*",
+    "@nestjs/common": "^11.0.0",
+    "@nestjs/core": "^11.0.0",
+    "@nestjs/platform-express": "^11.0.0",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.14.1",
+    "drizzle-orm": "^0.41.0",
+    "pg": "^8.13.3",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.11"
+  }
+}

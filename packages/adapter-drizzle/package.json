@@ -1,0 +1,29 @@
+{
+  "name": "@ferrum-edge/adapter-drizzle",
+  "version": "0.1.0",
+  "description": "TypeScript AST analyzer for NestJS controllers, class-validator DTOs, and Drizzle ORM schemas/queries",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts --shims --clean",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ferrum-edge/core": "workspace:*",
+    "typescript": "^5.7.3"
+  }
+}

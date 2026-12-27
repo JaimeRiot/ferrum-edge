@@ -1,0 +1,32 @@
+{
+  "name": "@ferrum-edge/cli",
+  "version": "0.1.0",
+  "description": "CLI for inspecting, compiling, verifying, and running FerrumEdge accelerators",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "bin": {
+    "ferrum-edge": "./dist/cli.js"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts src/cli.ts --format esm,cjs --dts --shims --clean",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ferrum-edge/adapter-drizzle": "workspace:*",
+    "@ferrum-edge/core": "workspace:*"
+  }
+}

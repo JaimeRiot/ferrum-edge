@@ -1,0 +1,20 @@
+[package]
+name = "ferrum-cdc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+ferrum-cache = { path = "../ferrum-cache" }
+ferrum-core = { path = "../ferrum-core" }
+ferrum-pool = { path = "../ferrum-pool" }
+pgwire-replication = "0.6"
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true

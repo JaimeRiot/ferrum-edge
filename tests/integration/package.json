@@ -1,0 +1,21 @@
+{
+  "name": "@ferrum-edge/integration-tests",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run --testTimeout=60000"
+  },
+  "dependencies": {
+    "@ferrum-edge/adapter-drizzle": "workspace:*",
+    "@ferrum-edge/cli": "workspace:*",
+    "@ferrum-edge/core": "workspace:*",
+    "@ferrum-edge/nestjs": "workspace:*"
+  },
+  "devDependencies": {
+    "pg": "^8.13.3",
+    "@types/pg": "^8.11.11",
+    "ws": "^8.18.0",
+    "@types/ws": "^8.5.14"
+  }
+}

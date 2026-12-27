@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace -- -D warnings
+      - run: cargo test --workspace
+
+  node-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile || pnpm install
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm -r --filter './packages/*' --filter '!./packages/platforms/*' test
+
+  build-binaries:
+    needs: [rust-test, node-test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: darwin-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            bin: ferrum-edge
+            use_zig: false
+          - id: darwin-x64
+            os: macos-13
+            target: x86_64-apple-darwin
+            bin: ferrum-edge
+            use_zig: false
+          - id: linux-x64-gnu
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: ferrum-edge
+            use_zig: false
+          - id: linux-x64-musl
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin: ferrum-edge
+            use_zig: true
+          - id: linux-arm64-gnu
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            bin: ferrum-edge
+            use_zig: true
+          - id: linux-arm64-musl
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            bin: ferrum-edge
+            use_zig: true
+          - id: win32-x64-msvc
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: ferrum-edge.exe
+            use_zig: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.use_zig
+        uses: goto-bus-stop/setup-zig@v2
+      - if: matrix.use_zig
+        run: cargo install cargo-zigbuild --locked
+      - if: matrix.use_zig
+        run: cargo zigbuild --release --target ${{ matrix.target }} -p ferrum-bin
+      - if: ${{ !matrix.use_zig }}
+        run: cargo build --release --target ${{ matrix.target }} -p ferrum-bin
+      - run: node scripts/stage-platform-pkg.mjs ${{ matrix.id }} target/${{ matrix.target }}/release/${{ matrix.bin }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrum-bin-${{ matrix.id }}
+          path: packages/platforms/${{ matrix.id }}/bin/${{ matrix.bin }}

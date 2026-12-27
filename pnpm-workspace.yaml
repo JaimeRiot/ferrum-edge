@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "packages/platforms/*"
+  - "tests/*"
+  - "benchmarks"
+  - "examples/*"
+
+allowBuilds:
+  esbuild: true

@@ -1,0 +1,55 @@
+name: Release NPM Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-all:
+    uses: ./.github/workflows/ci.yml
+
+  publish-npm:
+    needs: build-all
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ferrum-bin-*
+          path: downloaded-bins
+      - name: Stage prebuilt binaries into platform packages
+        run: |
+          for dir in downloaded-bins/ferrum-bin-*; do
+            id="${dir#downloaded-bins/ferrum-bin-}"
+            bin=$(ls "$dir" | head -n 1)
+            node scripts/stage-platform-pkg.mjs "$id" "$dir/$bin"
+          done
+      - run: pnpm install --frozen-lockfile || pnpm install
+      - run: pnpm build
+      - name: Publish platform binary packages first
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for dir in packages/platforms/*; do
+            pnpm --filter "./$dir" publish --access public --no-git-checks
+          done
+      - name: Publish core, nestjs, adapter-drizzle, and cli
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          pnpm --filter @ferrum-edge/core publish --access public --no-git-checks
+          pnpm --filter @ferrum-edge/nestjs publish --access public --no-git-checks
+          pnpm --filter @ferrum-edge/adapter-drizzle publish --access public --no-git-checks
+          pnpm --filter @ferrum-edge/cli publish --access public --no-git-checks

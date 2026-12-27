@@ -1,0 +1,34 @@
+{
+  "name": "@ferrum-edge/core",
+  "version": "0.1.0",
+  "description": "Core binary resolver and shared IR types for FerrumEdge",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts --shims --clean",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "optionalDependencies": {
+    "@ferrum-edge/bin-linux-x64-gnu": "0.1.0",
+    "@ferrum-edge/bin-linux-x64-musl": "0.1.0",
+    "@ferrum-edge/bin-linux-arm64-gnu": "0.1.0",
+    "@ferrum-edge/bin-linux-arm64-musl": "0.1.0",
+    "@ferrum-edge/bin-darwin-arm64": "0.1.0",
+    "@ferrum-edge/bin-darwin-x64": "0.1.0",
+    "@ferrum-edge/bin-win32-x64-msvc": "0.1.0"
+  }
+}

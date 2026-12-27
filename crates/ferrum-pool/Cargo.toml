@@ -1,0 +1,18 @@
+[package]
+name = "ferrum-pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+deadpool-postgres.workspace = true
+ferrum-core = { path = "../ferrum-core" }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true

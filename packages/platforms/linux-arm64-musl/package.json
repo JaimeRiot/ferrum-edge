@@ -1,0 +1,18 @@
+{
+  "name": "@ferrum-edge/bin-linux-arm64-musl",
+  "version": "0.1.0",
+  "description": "Prebuilt FerrumEdge Rust binary for linux-arm64-musl",
+  "license": "MIT OR Apache-2.0",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "musl"
+  ],
+  "files": [
+    "bin"
+  ]
+}
