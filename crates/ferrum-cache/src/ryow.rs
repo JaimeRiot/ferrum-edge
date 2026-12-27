@@ -38,10 +38,25 @@ impl RyowTracker {
         if self.window.is_zero() || subject_or_client.is_empty() {
             return;
         }
-        if self.recent_writers.len() > 50_000 {
+        if self.recent_writers.len() >= 50_000
+            && !self.recent_writers.contains_key(subject_or_client)
+        {
             let now = Instant::now();
             self.recent_writers
                 .retain(|_, expires_at| *expires_at > now);
+            if self.recent_writers.len() >= 50_000 {
+                // Gather keys in a block so DashMap's read guard drops before removal.
+                let evict_batch: Vec<String> = {
+                    self.recent_writers
+                        .iter()
+                        .take(64)
+                        .map(|e| e.key().clone())
+                        .collect()
+                };
+                for k in evict_batch {
+                    self.recent_writers.remove(&k);
+                }
+            }
         }
         self.recent_writers
             .insert(subject_or_client.to_string(), Instant::now() + self.window);
@@ -59,8 +74,8 @@ impl RyowTracker {
                 }
             }
         }
-        if let Some(token) = ryow_header {
-            return self.verify_token(token);
+        if let (Some(token), Some(expected_subj)) = (ryow_header, subject_or_client) {
+            return self.verify_token(token, expected_subj);
         }
         false
     }
@@ -72,7 +87,7 @@ impl RyowTracker {
         format!("{payload}:{sig}")
     }
 
-    pub fn verify_token(&self, token: &str) -> bool {
+    pub fn verify_token(&self, token: &str, expected_subject: &str) -> bool {
         let parts: Vec<&str> = token.rsplitn(2, ':').collect();
         if parts.len() != 2 {
             return false;
@@ -83,9 +98,12 @@ impl RyowTracker {
         if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
             return false;
         }
-        let Some((_, exp_str)) = payload.rsplit_once(':') else {
+        let Some((subj, exp_str)) = payload.rsplit_once(':') else {
             return false;
         };
+        if !constant_time_eq(subj.as_bytes(), expected_subject.as_bytes()) {
+            return false;
+        }
         let Ok(exp_ms) = exp_str.parse::<u64>() else {
             return false;
         };
@@ -141,7 +159,9 @@ mod tests {
         assert!(!tracker.should_bypass(Some("user-2"), None));
 
         let token = tracker.mint_token("user-2");
-        assert!(tracker.should_bypass(None, Some(&token)));
-        assert!(!tracker.should_bypass(None, Some("user-2:9999999999999:bad")));
+        assert!(tracker.should_bypass(Some("user-2"), Some(&token)));
+        // Bound to subject: user-3 cannot spoof user-2's RYOW token
+        assert!(!tracker.should_bypass(Some("user-3"), Some(&token)));
+        assert!(!tracker.should_bypass(Some("user-2"), Some("user-2:9999999999999:bad")));
     }
 }

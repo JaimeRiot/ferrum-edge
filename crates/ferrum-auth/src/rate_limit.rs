@@ -37,8 +37,22 @@ impl GcraRateLimiter {
         let emission_interval_ns = 1_000_000_000u64 / u64::from(rps);
         let delay_tolerance_ns = emission_interval_ns * u64::from(burst.saturating_sub(1));
 
-        if self.state.len() > self.max_entries {
+        if self.state.len() >= self.max_entries && !self.state.contains_key(key) {
             self.prune_expired(now_ns);
+            if self.state.len() >= self.max_entries {
+                // Hard cap against high-cardinality flood attacks: gather keys in a block so
+                // DashMap's read guard drops before removing (avoiding shard write-lock deadlock).
+                let evict_batch: Vec<String> = {
+                    self.state
+                        .iter()
+                        .take(64)
+                        .map(|e| e.key().clone())
+                        .collect()
+                };
+                for k in evict_batch {
+                    self.state.remove(&k);
+                }
+            }
         }
 
         let mut entry = self.state.entry(key.to_string()).or_insert(now_ns);
@@ -97,5 +111,18 @@ mod tests {
 
         // Separate key keeps independent quota
         assert!(limiter.check("ip:5.6.7.8", 1, 5).allowed);
+    }
+
+    #[test]
+    fn enforces_hard_cap_under_cardinality_flood() {
+        let limiter = GcraRateLimiter::new(1024);
+        for i in 0..3000 {
+            limiter.check(&format!("flood-ip-{i}"), 10, 10);
+        }
+        assert!(
+            limiter.state.len() <= 1024,
+            "rate limiter exceeded hard cap: {}",
+            limiter.state.len()
+        );
     }
 }

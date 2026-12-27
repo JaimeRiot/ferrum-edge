@@ -268,7 +268,12 @@ fn resolve_value(
     identity: Option<&AuthIdentity>,
 ) -> Result<Option<SqlParam>, FerrumError> {
     match src {
-        ValueSource::Param { name } => Ok(inputs.params.get(name).map(typed_to_sql)),
+        ValueSource::Param { name } => {
+            let val = inputs.params.get(name).ok_or_else(|| {
+                FerrumError::Validation(vec![format!("{name} should not be empty")])
+            })?;
+            Ok(Some(typed_to_sql(val)))
+        }
         ValueSource::Query { name } => Ok(inputs.query.get(name).map(typed_to_sql)),
         ValueSource::Claim { name } => {
             let val = identity

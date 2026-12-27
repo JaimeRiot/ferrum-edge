@@ -38,6 +38,8 @@ use uuid::Uuid;
 use crate::router::CompiledRouter;
 use crate::shadow::diff_json;
 
+const MAX_BUFFERABLE_BODY_BYTES: u64 = 4 * 1024 * 1024;
+
 pub struct AppState {
     pub config: EdgeConfig,
     pub manifest: ArcSwap<FerrumManifest>,
@@ -51,6 +53,7 @@ pub struct AppState {
     pub cdc_status: CdcStatus,
     pub prometheus: PrometheusHandle,
     pub shadow_semaphore: Arc<Semaphore>,
+    pub swr_semaphore: Arc<Semaphore>,
     pub canary_counter: AtomicU64,
 }
 
@@ -92,6 +95,7 @@ impl AppState {
             cdc_status,
             prometheus,
             shadow_semaphore: Arc::new(Semaphore::new(64)),
+            swr_semaphore: Arc::new(Semaphore::new(64)),
             canary_counter: AtomicU64::new(0),
         }))
     }
@@ -398,111 +402,108 @@ async fn handle_edge_request(
 
             // Phase 1: Edge Cached Proxy
             if let Some(policy) = &route.cache_policy {
-                if !bypass_cache {
-                    let tenant_id = policy
-                        .tenant_claim
-                        .as_deref()
-                        .and_then(|c| identity.as_ref().and_then(|id| id.get_claim_str(c)))
-                        .or_else(|| identity.as_ref().and_then(|id| id.tenant_id.clone()));
-                    let user_scope = if policy.scope_by_user {
-                        identity.as_ref().and_then(|id| id.subject.clone())
-                    } else {
-                        None
-                    };
-                    let cache_key = build_cache_key(&CacheKeyInput {
-                        method: method.as_str(),
-                        path: &path,
-                        query: query_str.as_deref(),
-                        headers: &headers,
-                        vary_headers: &policy.vary_headers,
-                        tenant_id: tenant_id.as_deref(),
-                        user_scope: user_scope.as_deref(),
-                    });
+                let cdc_ready = is_cdc_safe_for_cache(&state, policy);
+                if !bypass_cache && cdc_ready {
+                    if let Some((tenant_id, user_scope)) =
+                        resolve_cache_scope(route, policy, identity.as_ref())
+                    {
+                        let cache_key = build_cache_key(&CacheKeyInput {
+                            method: method.as_str(),
+                            path: &path,
+                            query: query_str.as_deref(),
+                            headers: &headers,
+                            vary_headers: &policy.vary_headers,
+                            tenant_id: tenant_id.as_deref(),
+                            user_scope: user_scope.as_deref(),
+                        });
 
-                    match state.cache.get(&cache_key).await {
-                        CacheLookup::Hit(entry) => {
-                            if is_etag_match(&headers, &entry.etag) {
-                                let mut r = Response::new(Body::empty());
-                                *r.status_mut() = StatusCode::NOT_MODIFIED;
+                        match state.cache.get(&cache_key).await {
+                            CacheLookup::Hit(entry) => {
+                                if is_etag_match(&headers, &entry.etag) {
+                                    let mut r = Response::new(Body::empty());
+                                    *r.status_mut() = StatusCode::NOT_MODIFIED;
+                                    r.headers_mut().insert(
+                                        HeaderName::from_static("x-ferrum-cache"),
+                                        HeaderValue::from_static("HIT-304"),
+                                    );
+                                    record_metrics(
+                                        &method,
+                                        &path,
+                                        StatusCode::NOT_MODIFIED,
+                                        "cache-hit",
+                                        start,
+                                    );
+                                    return r;
+                                }
+                                let mut r = Response::new(Body::from(entry.body.clone()));
+                                *r.status_mut() = entry.status;
+                                apply_cached_headers(r.headers_mut(), &entry);
                                 r.headers_mut().insert(
                                     HeaderName::from_static("x-ferrum-cache"),
-                                    HeaderValue::from_static("HIT-304"),
+                                    HeaderValue::from_static("HIT"),
                                 );
-                                record_metrics(
-                                    &method,
-                                    &path,
-                                    StatusCode::NOT_MODIFIED,
-                                    "cache-hit",
-                                    start,
-                                );
+                                record_metrics(&method, &path, entry.status, "cache-hit", start);
                                 return r;
                             }
-                            let mut r = Response::new(Body::from(entry.body.clone()));
-                            *r.status_mut() = entry.status;
-                            apply_cached_headers(r.headers_mut(), &entry);
-                            r.headers_mut().insert(
-                                HeaderName::from_static("x-ferrum-cache"),
-                                HeaderValue::from_static("HIT"),
-                            );
-                            record_metrics(&method, &path, entry.status, "cache-hit", start);
-                            return r;
-                        }
-                        CacheLookup::Stale(entry) => {
-                            if state.cache.try_begin_revalidate(&cache_key) {
-                                spawn_swr_revalidation(
-                                    Arc::clone(&state),
-                                    cache_key.clone(),
-                                    method.clone(),
-                                    uri.to_string(),
-                                    headers.clone(),
-                                    policy.clone(),
-                                    tenant_id.clone(),
-                                    traceparent.clone(),
+                            CacheLookup::Stale(entry) => {
+                                if state.cache.try_begin_revalidate(&cache_key) {
+                                    spawn_swr_revalidation(
+                                        Arc::clone(&state),
+                                        cache_key.clone(),
+                                        method.clone(),
+                                        uri.to_string(),
+                                        headers.clone(),
+                                        policy.clone(),
+                                        tenant_id.clone(),
+                                        traceparent.clone(),
+                                    );
+                                }
+                                let mut r = Response::new(Body::from(entry.body.clone()));
+                                *r.status_mut() = entry.status;
+                                apply_cached_headers(r.headers_mut(), &entry);
+                                r.headers_mut().insert(
+                                    HeaderName::from_static("x-ferrum-cache"),
+                                    HeaderValue::from_static("STALE"),
                                 );
+                                record_metrics(&method, &path, entry.status, "cache-stale", start);
+                                return r;
                             }
-                            let mut r = Response::new(Body::from(entry.body.clone()));
-                            *r.status_mut() = entry.status;
-                            apply_cached_headers(r.headers_mut(), &entry);
-                            r.headers_mut().insert(
-                                HeaderName::from_static("x-ferrum-cache"),
-                                HeaderValue::from_static("STALE"),
-                            );
-                            record_metrics(&method, &path, entry.status, "cache-stale", start);
-                            return r;
-                        }
-                        CacheLookup::Miss => {
-                            let (mut resp, maybe_body) =
-                                proxy_and_buffer_if_cacheable(&state, req, &traceparent).await;
-                            if let Some(body) = maybe_body {
-                                if is_response_cacheable(
-                                    resp.status(),
-                                    resp.headers(),
-                                    policy.scope_by_user,
-                                ) {
-                                    let entry = state
-                                        .cache
-                                        .insert(CacheInsert {
-                                            key: cache_key,
-                                            status: resp.status(),
-                                            headers: resp.headers(),
-                                            body,
-                                            ttl: Duration::from_millis(policy.ttl_ms),
-                                            swr: Duration::from_millis(policy.swr_ms.unwrap_or(0)),
-                                            tables: policy.depends_on_tables.clone(),
-                                            tenant_id,
-                                        })
-                                        .await;
-                                    if let Ok(etag_v) = HeaderValue::from_str(&entry.etag) {
-                                        resp.headers_mut().insert(http::header::ETAG, etag_v);
+                            CacheLookup::Miss => {
+                                let (mut resp, maybe_body) =
+                                    proxy_and_buffer_if_cacheable(&state, req, &traceparent).await;
+                                if let Some(body) = maybe_body {
+                                    if is_response_cacheable(
+                                        resp.status(),
+                                        resp.headers(),
+                                        policy.scope_by_user || user_scope.is_some(),
+                                    ) {
+                                        let entry = state
+                                            .cache
+                                            .insert(CacheInsert {
+                                                key: cache_key,
+                                                status: resp.status(),
+                                                headers: resp.headers(),
+                                                body,
+                                                ttl: Duration::from_millis(policy.ttl_ms),
+                                                swr: Duration::from_millis(
+                                                    policy.swr_ms.unwrap_or(0),
+                                                ),
+                                                tables: policy.depends_on_tables.clone(),
+                                                tenant_id,
+                                            })
+                                            .await;
+                                        if let Ok(etag_v) = HeaderValue::from_str(&entry.etag) {
+                                            resp.headers_mut().insert(http::header::ETAG, etag_v);
+                                        }
                                     }
                                 }
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static("x-ferrum-cache"),
+                                    HeaderValue::from_static("MISS"),
+                                );
+                                record_metrics(&method, &path, resp.status(), "cache-miss", start);
+                                return resp;
                             }
-                            resp.headers_mut().insert(
-                                HeaderName::from_static("x-ferrum-cache"),
-                                HeaderValue::from_static("MISS"),
-                            );
-                            record_metrics(&method, &path, resp.status(), "cache-miss", start);
-                            return resp;
                         }
                     }
                 }
@@ -538,26 +539,25 @@ async fn handle_compiled_direct(
         Err(err) => return Ok(error_response(&err)),
     };
 
-    let tenant_id = identity.and_then(|id| id.tenant_id.clone());
-    let cache_key_opt = route.cache_policy.as_ref().map(|policy| {
-        let user_scope = if policy.scope_by_user {
-            identity.and_then(|id| id.subject.clone())
-        } else {
-            None
-        };
-        build_cache_key(&CacheKeyInput {
+    let cache_entry_meta = route.cache_policy.as_ref().and_then(|policy| {
+        if !is_cdc_safe_for_cache(state, policy) {
+            return None;
+        }
+        let (tid, user_scope) = resolve_cache_scope(route, policy, identity)?;
+        let key = build_cache_key(&CacheKeyInput {
             method: "GET",
             path: actual_path,
             query: actual_query,
             headers: req_headers,
             vary_headers: &policy.vary_headers,
-            tenant_id: tenant_id.as_deref(),
+            tenant_id: tid.as_deref(),
             user_scope: user_scope.as_deref(),
-        })
+        });
+        Some((key, policy, tid))
     });
 
     if !bypass_cache {
-        if let Some(key) = &cache_key_opt {
+        if let Some((key, _, _)) = &cache_entry_meta {
             if let CacheLookup::Hit(entry) = state.cache.get(key).await {
                 let mut r = Response::new(Body::from(entry.body.clone()));
                 *r.status_mut() = entry.status;
@@ -583,7 +583,7 @@ async fn handle_compiled_direct(
                 HeaderName::from_static("x-ferrum-mode"),
                 HeaderValue::from_static("compiled-direct"),
             );
-            if let (Some(key), Some(policy)) = (cache_key_opt, &route.cache_policy) {
+            if let Some((key, policy, tid)) = cache_entry_meta {
                 state
                     .cache
                     .insert(CacheInsert {
@@ -594,7 +594,7 @@ async fn handle_compiled_direct(
                         ttl: Duration::from_millis(policy.ttl_ms),
                         swr: Duration::from_millis(policy.swr_ms.unwrap_or(0)),
                         tables: policy.depends_on_tables.clone(),
-                        tenant_id,
+                        tenant_id: tid,
                     })
                     .await;
             }
@@ -780,6 +780,65 @@ async fn bridge_websockets(client: WebSocket, target_url: &str) -> Result<(), St
     Ok(())
 }
 
+struct RevalidateGuard {
+    cache: Arc<ResponseCache>,
+    key: String,
+}
+
+impl Drop for RevalidateGuard {
+    fn drop(&mut self) {
+        self.cache.finish_revalidate(&self.key);
+    }
+}
+
+fn is_cdc_safe_for_cache(state: &AppState, policy: &ferrum_core::CachePolicy) -> bool {
+    if policy.depends_on_tables.is_empty() {
+        return true;
+    }
+    let cdc_enabled = state
+        .config
+        .cdc
+        .as_ref()
+        .map(|c| c.enabled)
+        .unwrap_or(false);
+    if !cdc_enabled {
+        return true;
+    }
+    state.cdc_status.is_connected()
+}
+
+/// Fail-safe tenant & user isolation for cached responses.
+/// Authenticated routes without a tenant claim automatically isolate by `subject`
+/// so one user's data is never served to another user.
+fn resolve_cache_scope(
+    route: &RouteSpec,
+    policy: &ferrum_core::CachePolicy,
+    identity: Option<&AuthIdentity>,
+) -> Option<(Option<String>, Option<String>)> {
+    let tenant_id = policy
+        .tenant_claim
+        .as_deref()
+        .and_then(|c| identity.and_then(|id| id.get_claim_str(c)))
+        .or_else(|| identity.and_then(|id| id.tenant_id.clone()));
+
+    let mut user_scope = if policy.scope_by_user {
+        identity.and_then(|id| id.subject.clone())
+    } else {
+        None
+    };
+
+    if route.auth.required {
+        let id = identity?;
+        if tenant_id.is_none() && user_scope.is_none() {
+            // Fail-safe fallback: isolate per authenticated subject if no tenant_id exists
+            user_scope = id.subject.clone();
+            user_scope.as_ref()?;
+        }
+    }
+
+    Some((tenant_id, user_scope))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_swr_revalidation(
     state: Arc<AppState>,
@@ -791,7 +850,17 @@ fn spawn_swr_revalidation(
     tenant_id: Option<String>,
     traceparent: String,
 ) {
+    let Ok(permit) = state.swr_semaphore.clone().try_acquire_owned() else {
+        state.cache.finish_revalidate(&cache_key);
+        return;
+    };
     tokio::spawn(async move {
+        let _permit = permit;
+        let _guard = RevalidateGuard {
+            cache: Arc::clone(&state.cache),
+            key: cache_key.clone(),
+        };
+
         let upstream = format!(
             "{}{}",
             state.config.upstream_url.trim_end_matches('/'),
@@ -808,25 +877,34 @@ fn spawn_swr_revalidation(
         if let Ok(resp) = builder.send().await {
             let status = resp.status();
             let resp_headers = resp.headers().clone();
-            if let Ok(body) = resp.bytes().await {
-                if is_response_cacheable(status, &resp_headers, policy.scope_by_user) {
-                    state
-                        .cache
-                        .insert(CacheInsert {
-                            key: cache_key.clone(),
-                            status,
-                            headers: &resp_headers,
-                            body,
-                            ttl: Duration::from_millis(policy.ttl_ms),
-                            swr: Duration::from_millis(policy.swr_ms.unwrap_or(0)),
-                            tables: policy.depends_on_tables.clone(),
-                            tenant_id,
-                        })
-                        .await;
+            let too_large = resp_headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|n| n > MAX_BUFFERABLE_BODY_BYTES)
+                .unwrap_or(false);
+            if !too_large {
+                if let Ok(body) = resp.bytes().await {
+                    if body.len() as u64 <= MAX_BUFFERABLE_BODY_BYTES
+                        && is_response_cacheable(status, &resp_headers, policy.scope_by_user)
+                    {
+                        state
+                            .cache
+                            .insert(CacheInsert {
+                                key: cache_key.clone(),
+                                status,
+                                headers: &resp_headers,
+                                body,
+                                ttl: Duration::from_millis(policy.ttl_ms),
+                                swr: Duration::from_millis(policy.swr_ms.unwrap_or(0)),
+                                tables: policy.depends_on_tables.clone(),
+                                tenant_id,
+                            })
+                            .await;
+                    }
                 }
             }
         }
-        state.cache.finish_revalidate(&cache_key);
     });
 }
 
@@ -903,14 +981,30 @@ async fn proxy_inner(
 
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
+    let is_sse = resp_headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    let exceeds_buffer_cap = resp_headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|n| n > MAX_BUFFERABLE_BODY_BYTES)
+        .unwrap_or(false);
 
-    if buffer_body {
+    if buffer_body && !is_sse && !exceeds_buffer_cap {
         match upstream_resp.bytes().await {
             Ok(bytes) => {
-                let mut out = Response::new(Body::from(bytes.clone()));
+                let maybe_buf = if bytes.len() as u64 <= MAX_BUFFERABLE_BODY_BYTES {
+                    Some(bytes.clone())
+                } else {
+                    None
+                };
+                let mut out = Response::new(Body::from(bytes));
                 *out.status_mut() = status;
                 copy_response_headers(&resp_headers, out.headers_mut());
-                (out, Some(bytes))
+                (out, maybe_buf)
             }
             Err(err) => (
                 error_response(&FerrumError::Upstream(format!(

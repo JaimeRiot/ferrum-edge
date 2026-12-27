@@ -65,30 +65,51 @@ pub struct CacheInsert<'a> {
     pub tenant_id: Option<String>,
 }
 
-/// Lock-free memory-bounded response cache with multi-tenant table invalidation indexes.
+/// Lock-free memory-bounded response cache with leak-free multi-tenant table invalidation indexes.
 pub struct ResponseCache {
     inner: Cache<String, Arc<CachedResponse>>,
     /// table -> all cache keys depending on that table
-    table_all_index: DashMap<String, DashSet<String>>,
+    table_all_index: Arc<DashMap<String, DashSet<String>>>,
     /// (table, tenant_id) -> cache keys scoped to that tenant
-    table_tenant_index: DashMap<(String, String), DashSet<String>>,
+    table_tenant_index: Arc<DashMap<(String, String), DashSet<String>>>,
     /// table -> cache keys without tenant scope (invalidated on any tenant change)
-    table_global_index: DashMap<String, DashSet<String>>,
+    table_global_index: Arc<DashMap<String, DashSet<String>>>,
     /// active background SWR revalidations to coalesce stampedes
     revalidating: DashSet<String>,
 }
 
 impl ResponseCache {
     pub fn new(max_bytes: u64) -> Self {
+        let table_all_index = Arc::new(DashMap::<String, DashSet<String>>::new());
+        let table_tenant_index = Arc::new(DashMap::<(String, String), DashSet<String>>::new());
+        let table_global_index = Arc::new(DashMap::<String, DashSet<String>>::new());
+
+        let all_ref = Arc::clone(&table_all_index);
+        let tenant_ref = Arc::clone(&table_tenant_index);
+        let global_ref = Arc::clone(&table_global_index);
+
         let inner = Cache::builder()
-            .max_capacity(max_bytes.max(1024 * 1024))
+            .max_capacity(max_bytes.max(64 * 1024))
             .weigher(|_k: &String, v: &Arc<CachedResponse>| v.byte_weight())
+            .eviction_listener(
+                move |key: Arc<String>, entry: Arc<CachedResponse>, _cause| {
+                    for table in &entry.tables {
+                        let norm = table.to_ascii_lowercase();
+                        remove_from_set_map(&all_ref, &norm, key.as_str());
+                        if let Some(tid) = &entry.tenant_id {
+                            remove_from_set_map(&tenant_ref, &(norm, tid.clone()), key.as_str());
+                        } else {
+                            remove_from_set_map(&global_ref, &norm, key.as_str());
+                        }
+                    }
+                },
+            )
             .build();
         Self {
             inner,
-            table_all_index: DashMap::new(),
-            table_tenant_index: DashMap::new(),
-            table_global_index: DashMap::new(),
+            table_all_index,
+            table_tenant_index,
+            table_global_index,
             revalidating: DashSet::new(),
         }
     }
@@ -214,16 +235,47 @@ impl ResponseCache {
     pub fn entry_count(&self) -> u64 {
         self.inner.entry_count()
     }
+
+    pub fn index_key_count(&self) -> usize {
+        self.table_all_index.iter().map(|e| e.value().len()).sum()
+    }
+
+    pub async fn run_pending_tasks(&self) {
+        self.inner.run_pending_tasks().await;
+    }
+}
+
+fn remove_from_set_map<K>(map: &DashMap<K, DashSet<String>>, map_key: &K, cache_key: &str)
+where
+    K: Eq + std::hash::Hash,
+{
+    let should_remove_bucket = if let Some(set) = map.get(map_key) {
+        set.remove(cache_key);
+        set.is_empty()
+    } else {
+        false
+    };
+    if should_remove_bucket {
+        map.remove_if(map_key, |_, s| s.is_empty());
+    }
 }
 
 /// Checks HTTP response headers and status for strict cache safety.
-/// Never caches Set-Cookie, errors, or `Cache-Control: no-store` / `private` (unless `allow_private`).
+/// Never caches Set-Cookie, `Vary: *`, errors, or `Cache-Control: no-store` / `private` (unless `allow_private`).
 pub fn is_response_cacheable(status: StatusCode, headers: &HeaderMap, allow_private: bool) -> bool {
     if !status.is_success() {
         return false;
     }
     if headers.contains_key(http::header::SET_COOKIE) {
         return false;
+    }
+    if let Some(vary) = headers
+        .get(http::header::VARY)
+        .and_then(|v| v.to_str().ok())
+    {
+        if vary.split(',').any(|t| t.trim() == "*") {
+            return false;
+        }
     }
     if let Some(cc) = headers
         .get(http::header::CACHE_CONTROL)
@@ -343,5 +395,37 @@ mod tests {
             HeaderValue::from_static("no-store"),
         );
         assert!(!is_response_cacheable(StatusCode::OK, &hdrs2, true));
+
+        let mut hdrs3 = HeaderMap::new();
+        hdrs3.insert(http::header::VARY, HeaderValue::from_static("Accept, *"));
+        assert!(!is_response_cacheable(StatusCode::OK, &hdrs3, false));
+    }
+
+    #[tokio::test]
+    async fn eviction_cleans_up_inverted_indexes() {
+        let cache = ResponseCache::new(64 * 1024);
+        let headers = HeaderMap::new();
+        let payload = Bytes::from(vec![b'x'; 2048]);
+        for i in 0..200 {
+            cache
+                .insert(CacheInsert {
+                    key: format!("key-{i}"),
+                    status: StatusCode::OK,
+                    headers: &headers,
+                    body: payload.clone(),
+                    ttl: Duration::from_secs(60),
+                    swr: Duration::from_secs(0),
+                    tables: vec!["orders".into()],
+                    tenant_id: Some(format!("tenant-{}", i % 10)),
+                })
+                .await;
+        }
+        cache.run_pending_tasks().await;
+        assert!(cache.entry_count() < 200);
+        assert!(
+            cache.index_key_count() < 200,
+            "inverted index leaked evicted keys: {}",
+            cache.index_key_count()
+        );
     }
 }

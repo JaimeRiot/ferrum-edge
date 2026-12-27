@@ -118,9 +118,14 @@ pub fn decode_pgoutput(
                         relations.get(&relation_id),
                         tenant_col_names,
                     );
+                    // If a row changed tenant_id, return None so BOTH old and new tenants are invalidated
+                    let effective_tenant = match (old_tenant, new_tenant) {
+                        (Some(o), Some(n)) if o != n => None,
+                        (o, n) => n.or(o),
+                    };
                     return Some(PgOutputEvent::Update(TupleChange {
                         relation_id,
-                        tenant_id: new_tenant.or(old_tenant),
+                        tenant_id: effective_tenant,
                     }));
                 }
                 return Some(PgOutputEvent::Update(TupleChange {
