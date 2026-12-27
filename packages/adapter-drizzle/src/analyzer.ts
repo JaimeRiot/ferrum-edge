@@ -650,16 +650,48 @@ function extractOrderByExpr(
 
 function hasImperativeSideEffects(body: ts.Block, sf: ts.SourceFile): boolean {
   let unsafe = false;
+  const forbiddenPatterns = [
+    "fetch(",
+    "axios",
+    ".insert(",
+    ".update(",
+    ".delete(",
+    ".execute(",
+    "$executeRaw",
+    "$queryRaw",
+    ".emit(",
+    ".publish(",
+    ".send(",
+    ".save(",
+    ".create(",
+    ".remove(",
+    ".post(",
+    ".put(",
+    ".patch(",
+  ];
+
   function scan(node: ts.Node) {
     if (unsafe) return;
+    if (
+      ts.isForStatement(node) ||
+      ts.isForOfStatement(node) ||
+      ts.isForInStatement(node) ||
+      ts.isWhileStatement(node) ||
+      ts.isDoStatement(node)
+    ) {
+      unsafe = true;
+      return;
+    }
     if (ts.isCallExpression(node)) {
       const text = node.expression.getText(sf);
       if (
-        text.startsWith("fetch") ||
-        text.includes("axios") ||
-        text.includes(".emit(") ||
-        text.includes(".publish(")
+        forbiddenPatterns.some((pat) => text.includes(pat) || text.startsWith(pat.replace("(", "")))
       ) {
+        unsafe = true;
+        return;
+      }
+      // Reject raw pool/client `.query(...)` calls (Drizzle uses `db.query.<table>.findMany`)
+      if (text.endsWith(".query")) {
         unsafe = true;
         return;
       }

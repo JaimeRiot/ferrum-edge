@@ -114,6 +114,13 @@ describe("@ferrum-edge/adapter-drizzle", () => {
           createOrder() {
             return { created: true };
           }
+
+          @Get("unsafe-side-effect")
+          @EdgeDirect({ tenantColumn: "tenant_id" })
+          unsafeGet() {
+            db.insert(orders).values({ id: "x" });
+            return db.query.orders.findMany({});
+          }
         }
         `,
       );
@@ -122,9 +129,12 @@ describe("@ferrum-edge/adapter-drizzle", () => {
         fileNames: [schemaFile, serviceFile, ctrlFile],
       });
 
-      expect(report.summary.total).toBe(3);
+      expect(report.summary.total).toBe(4);
       expect(report.summary.compiledDirect).toBe(2);
-      expect(report.summary.passThrough).toBe(1);
+      expect(report.summary.passThrough).toBe(2);
+
+      const unsafeRoute = report.routes.find((r) => r.id === "OrdersController.unsafeGet");
+      expect(unsafeRoute?.mode).toBe("PASS_THROUGH");
 
       const searchRoute = report.routes.find((r) => r.id === "OrdersController.search");
       expect(searchRoute?.query_ir?.filters?.map((f) => f.op)).toEqual(["eq", "gte"]);

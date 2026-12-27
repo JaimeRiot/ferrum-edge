@@ -101,6 +101,7 @@ describe("FerrumEdge End-to-End Integration (Real PostgreSQL + CDC + Direct SQL)
       ALTER TABLE orders REPLICA IDENTITY FULL;
       INSERT INTO orders (id, tenant_id, status, total) VALUES
         ('ord-1', 'tenant-a', 'pending', 100),
+        ('ord-empty', 'tenant-a', 'draft', 0),
         ('ord-2', 'tenant-b', 'paid', 250);
       INSERT INTO order_items (id, order_id, sku) VALUES
         ('itm-1', 'ord-1', 'SKU-A'),
@@ -135,6 +136,16 @@ describe("FerrumEdge End-to-End Integration (Real PostgreSQL + CDC + Direct SQL)
         );
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ...rows[0], items }));
+        return;
+      }
+      if (req.url === "/api/custom-guard") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ apiKeyHeader: req.headers["x-api-key"] ?? null }));
+        return;
+      }
+      if (req.url === "/api/fallback-broken") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ recoveredByNest: true }));
         return;
       }
       if (req.url === "/api/events") {
@@ -253,6 +264,77 @@ describe("FerrumEdge End-to-End Integration (Real PostgreSQL + CDC + Direct SQL)
         reason: null,
       },
       {
+        id: "OrdersController.customGuardPassThrough",
+        method: "GET",
+        path_pattern: "/api/custom-guard",
+        mode: "PASS_THROUGH",
+        auth: { required: true, required_roles: [] },
+        cache_policy: null,
+        invalidate_tables: [],
+        validation_ir: null,
+        query_ir: null,
+        rollout: { shadow: false, canary_percent: null },
+        reason: null,
+      },
+      {
+        id: "OrdersController.brokenCompiledFallback",
+        method: "GET",
+        path_pattern: "/api/fallback-broken",
+        mode: "COMPILED_DIRECT",
+        auth: { required: false, required_roles: [] },
+        cache_policy: null,
+        invalidate_tables: [],
+        validation_ir: null,
+        query_ir: {
+          root_table: "non_existent_table_for_fallback_test",
+          single: true,
+          columns: [{ db_column: "id", json_key: "id", pg_type: "text" }],
+        },
+        rollout: { shadow: false, canary_percent: null },
+        reason: null,
+      },
+      {
+        id: "OrdersController.directCachedDetail",
+        method: "GET",
+        path_pattern: "/api/direct-cached/orders/:id",
+        mode: "COMPILED_DIRECT",
+        auth: { required: true, required_roles: [] },
+        cache_policy: {
+          ttl_ms: 30_000,
+          depends_on_tables: ["orders"],
+          tenant_claim: "tenantId",
+        },
+        invalidate_tables: [],
+        validation_ir: {
+          params: [{ name: "id", field_type: "string", required: true, min_len: 3 }],
+          query: [],
+        },
+        query_ir: {
+          root_table: "orders",
+          single: true,
+          tenant_column: "tenant_id",
+          columns: [
+            { db_column: "id", json_key: "id", pg_type: "text" },
+            { db_column: "status", json_key: "status", pg_type: "text" },
+            { db_column: "total", json_key: "total", pg_type: "integer" },
+          ],
+          filters: [{ column: "id", op: "eq", value: { kind: "param", name: "id" } }],
+          relations: [
+            {
+              json_key: "items",
+              target_table: "order_items",
+              relation_type: "many",
+              local_column: "id",
+              foreign_column: "order_id",
+              columns: [{ db_column: "sku", json_key: "sku", pg_type: "text" }],
+              order_by: [{ column: "sku", direction: "ASC" }],
+            },
+          ],
+        },
+        rollout: { shadow: false, canary_percent: null },
+        reason: null,
+      },
+      {
         id: "OrdersController.updateOrder",
         method: "POST",
         path_pattern: "/api/orders/touch",
@@ -319,7 +401,10 @@ describe("FerrumEdge End-to-End Integration (Real PostgreSQL + CDC + Direct SQL)
     });
     expect(r1.status).toBe(200);
     expect(r1.headers.get("x-ferrum-cache")).toBe("MISS");
-    expect(await r1.json()).toEqual([{ id: "ord-1", tenant_id: "tenant-a", status: "pending", total: 100 }]);
+    expect(await r1.json()).toEqual([
+      { id: "ord-1", tenant_id: "tenant-a", status: "pending", total: 100 },
+      { id: "ord-empty", tenant_id: "tenant-a", status: "draft", total: 0 },
+    ]);
     expect(upstreamCalls).toBe(callsBefore + 1);
 
     // 3. Second call for tenant A -> HIT (zero upstream call)
@@ -454,5 +539,55 @@ describe("FerrumEdge End-to-End Integration (Real PostgreSQL + CDC + Direct SQL)
       ws.addEventListener("error", (err) => rejectEcho(err));
     });
     expect(wsEcho).toBe("echo:ferrum-ping");
+  });
+
+  it("guarantees safe fallback, zero Shadow upstream duplication, and distinct cached :id parity", async () => {
+    const tokenA = signHs256({ sub: "user-safety", tenantId: "tenant-a", exp: Math.floor(Date.now() / 1000) + 300 }, jwtSecret);
+
+    // 1. PASS_THROUGH route with @UseGuards (no Bearer JWT) must pass safely to NestJS
+    const customGuardRes = await fetch(`http://127.0.0.1:${edgePort}/api/custom-guard`, {
+      headers: { "x-api-key": "secret-key-123" },
+    });
+    expect(customGuardRes.status).toBe(200);
+    expect(await customGuardRes.json()).toEqual({ apiKeyHeader: "secret-key-123" });
+
+    // 2. COMPILED_DIRECT DB failure falls back cleanly to NestJS upstream (x-ferrum-mode: fallback-upstream)
+    const fallbackRes = await fetch(`http://127.0.0.1:${edgePort}/api/fallback-broken`);
+    expect(fallbackRes.status).toBe(200);
+    expect(fallbackRes.headers.get("x-ferrum-mode")).toBe("fallback-upstream");
+    expect(await fallbackRes.json()).toEqual({ recoveredByNest: true });
+
+    const metricsAfterFallback = await (
+      await fetch(`http://127.0.0.1:${edgePort}/_ferrum/metrics`)
+    ).text();
+    expect(metricsAfterFallback).toContain(
+      'ferrum_fallback_total{route="OrdersController.brokenCompiledFallback"} 1',
+    );
+
+    // 3. Shadow never duplicates HTTP calls to NestJS upstream (3 requests -> exactly +3 upstreamCalls)
+    const callsStart = upstreamCalls;
+    for (let i = 0; i < 3; i++) {
+      const r = await fetch(`http://127.0.0.1:${edgePort}/api/shadow/orders/ord-empty`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      expect(r.status).toBe(200);
+      expect(await r.json()).toEqual({
+        id: "ord-empty",
+        status: "draft",
+        total: 0,
+        items: [],
+      });
+    }
+    expect(upstreamCalls).toBe(callsStart + 3);
+
+    // 4. Cached COMPILED_DIRECT routes isolate :id keys (ord-1 != ord-empty)
+    const c1 = await fetch(`http://127.0.0.1:${edgePort}/api/direct-cached/orders/ord-1`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const cEmpty = await fetch(`http://127.0.0.1:${edgePort}/api/direct-cached/orders/ord-empty`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    expect((await c1.json()).id).toBe("ord-1");
+    expect((await cEmpty.json()).id).toBe("ord-empty");
   });
 });

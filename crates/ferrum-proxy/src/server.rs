@@ -190,31 +190,40 @@ async fn handle_edge_request(
     let matched = router_guard.match_route(&method, &path);
 
     let mut identity: Option<AuthIdentity> = None;
+    let mut force_pass_through = false;
     if let Some(m) = &matched {
         if m.route.auth.required {
-            match state
-                .jwt
-                .verify_bearer(
-                    headers
-                        .get(http::header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok()),
-                )
-                .await
-            {
-                Ok(id) => {
-                    if !m.route.auth.required_roles.is_empty()
-                        && !m
-                            .route
-                            .auth
-                            .required_roles
-                            .iter()
-                            .any(|req_role| id.roles.iter().any(|r| r == req_role))
-                    {
-                        return error_response(&FerrumError::Forbidden("Insufficient role".into()));
+            // Only enforce edge JWT when this route is edge-accelerated AND JWT verifier is configured.
+            // PASS_THROUGH routes (or custom NestJS cookie/API-key guards) fall back cleanly to NestJS.
+            if m.route.mode == RouteMode::PassThrough || !state.jwt.is_configured() {
+                force_pass_through = true;
+            } else {
+                match state
+                    .jwt
+                    .verify_bearer(
+                        headers
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                    )
+                    .await
+                {
+                    Ok(id) => {
+                        if !m.route.auth.required_roles.is_empty()
+                            && !m
+                                .route
+                                .auth
+                                .required_roles
+                                .iter()
+                                .any(|req_role| id.roles.iter().any(|r| r == req_role))
+                        {
+                            return error_response(&FerrumError::Forbidden(
+                                "Insufficient role".into(),
+                            ));
+                        }
+                        identity = Some(id);
                     }
-                    identity = Some(id);
+                    Err(err) => return error_response(&err),
                 }
-                Err(err) => return error_response(&err),
             }
         }
     }
@@ -296,7 +305,7 @@ async fn handle_edge_request(
         return resp;
     }
 
-    if is_read {
+    if is_read && !force_pass_through {
         if let Some(m) = &matched {
             let route = m.route;
             let ryow_header = headers.get("x-ferrum-ryow").and_then(|v| v.to_str().ok());
@@ -313,9 +322,11 @@ async fn handle_edge_request(
                         );
 
                     if use_canary {
-                        let resp = handle_compiled_direct(
+                        match handle_compiled_direct(
                             &state,
                             route,
+                            &path,
+                            query_str.as_deref(),
                             &m.params,
                             &raw_query,
                             &headers,
@@ -324,9 +335,38 @@ async fn handle_edge_request(
                             query_ir,
                             bypass_cache,
                         )
-                        .await;
-                        record_metrics(&method, &path, resp.status(), "compiled-direct", start);
-                        return resp;
+                        .await
+                        {
+                            Ok(resp) => {
+                                record_metrics(
+                                    &method,
+                                    &path,
+                                    resp.status(),
+                                    "compiled-direct",
+                                    start,
+                                );
+                                return resp;
+                            }
+                            Err(err) => {
+                                warn!(route = %route.id, error = %err, "Compiled direct failed; falling back to NestJS upstream");
+                                counter!("ferrum_fallback_total", "route" => route.id.clone())
+                                    .increment(1);
+                                let mut fallback_resp =
+                                    proxy_to_upstream(&state, req, &traceparent).await;
+                                fallback_resp.headers_mut().insert(
+                                    HeaderName::from_static("x-ferrum-mode"),
+                                    HeaderValue::from_static("fallback-upstream"),
+                                );
+                                record_metrics(
+                                    &method,
+                                    &path,
+                                    fallback_resp.status(),
+                                    "fallback-upstream",
+                                    start,
+                                );
+                                return fallback_resp;
+                            }
+                        }
                     } else if route.rollout.shadow {
                         // Serve via NestJS and asynchronously diff against Ferrum compiled executor
                         let (mut upstream_resp, maybe_body) =
@@ -483,6 +523,8 @@ async fn handle_edge_request(
 async fn handle_compiled_direct(
     state: &Arc<AppState>,
     route: &RouteSpec,
+    actual_path: &str,
+    actual_query: Option<&str>,
     params: &HashMap<String, String>,
     raw_query: &HashMap<String, String>,
     req_headers: &HeaderMap,
@@ -490,10 +532,10 @@ async fn handle_compiled_direct(
     pool: &PgPool,
     query_ir: &ferrum_core::QueryIr,
     bypass_cache: bool,
-) -> Response {
+) -> Result<Response, FerrumError> {
     let validated = match validate_request_inputs(route.validation_ir.as_ref(), params, raw_query) {
         Ok(v) => v,
-        Err(err) => return error_response(&err),
+        Err(err) => return Ok(error_response(&err)),
     };
 
     let tenant_id = identity.and_then(|id| id.tenant_id.clone());
@@ -505,8 +547,8 @@ async fn handle_compiled_direct(
         };
         build_cache_key(&CacheKeyInput {
             method: "GET",
-            path: &route.path_pattern,
-            query: None,
+            path: actual_path,
+            query: actual_query,
             headers: req_headers,
             vary_headers: &policy.vary_headers,
             tenant_id: tenant_id.as_deref(),
@@ -524,7 +566,7 @@ async fn handle_compiled_direct(
                     HeaderName::from_static("x-ferrum-mode"),
                     HeaderValue::from_static("compiled-direct-hit"),
                 );
-                return r;
+                return Ok(r);
             }
         }
     }
@@ -556,9 +598,14 @@ async fn handle_compiled_direct(
                     })
                     .await;
             }
-            r
+            Ok(r)
         }
-        Err(err) => error_response(&err),
+        Err(
+            err @ (FerrumError::NotFound(_)
+            | FerrumError::Forbidden(_)
+            | FerrumError::Validation(_)),
+        ) => Ok(error_response(&err)),
+        Err(err) => Err(err),
     }
 }
 
