@@ -34,7 +34,7 @@ jobs:
             bin=$(ls "$dir" | head -n 1)
             node scripts/stage-platform-pkg.mjs "$id" "$dir/$bin"
           done
-      - run: pnpm install --frozen-lockfile || pnpm install
+      - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - name: Publish platform binary packages first
         env:

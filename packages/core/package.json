@@ -23,12 +23,12 @@
     "test": "vitest run"
   },
   "optionalDependencies": {
-    "@ferrum-edge/bin-linux-x64-gnu": "0.1.0",
-    "@ferrum-edge/bin-linux-x64-musl": "0.1.0",
-    "@ferrum-edge/bin-linux-arm64-gnu": "0.1.0",
-    "@ferrum-edge/bin-linux-arm64-musl": "0.1.0",
-    "@ferrum-edge/bin-darwin-arm64": "0.1.0",
-    "@ferrum-edge/bin-darwin-x64": "0.1.0",
-    "@ferrum-edge/bin-win32-x64-msvc": "0.1.0"
+    "@ferrum-edge/bin-linux-x64-gnu": "workspace:*",
+    "@ferrum-edge/bin-linux-x64-musl": "workspace:*",
+    "@ferrum-edge/bin-linux-arm64-gnu": "workspace:*",
+    "@ferrum-edge/bin-linux-arm64-musl": "workspace:*",
+    "@ferrum-edge/bin-darwin-arm64": "workspace:*",
+    "@ferrum-edge/bin-darwin-x64": "workspace:*",
+    "@ferrum-edge/bin-win32-x64-msvc": "workspace:*"
   }
 }

@@ -91,7 +91,29 @@ importers:
         specifier: workspace:*
         version: link:../core
 
-  packages/core: {}
+  packages/core:
+    optionalDependencies:
+      '@ferrum-edge/bin-darwin-arm64':
+        specifier: workspace:*
+        version: link:../platforms/darwin-arm64
+      '@ferrum-edge/bin-darwin-x64':
+        specifier: workspace:*
+        version: link:../platforms/darwin-x64
+      '@ferrum-edge/bin-linux-arm64-gnu':
+        specifier: workspace:*
+        version: link:../platforms/linux-arm64-gnu
+      '@ferrum-edge/bin-linux-arm64-musl':
+        specifier: workspace:*
+        version: link:../platforms/linux-arm64-musl
+      '@ferrum-edge/bin-linux-x64-gnu':
+        specifier: workspace:*
+        version: link:../platforms/linux-x64-gnu
+      '@ferrum-edge/bin-linux-x64-musl':
+        specifier: workspace:*
+        version: link:../platforms/linux-x64-musl
+      '@ferrum-edge/bin-win32-x64-msvc':
+        specifier: workspace:*
+        version: link:../platforms/win32-x64-msvc
 
   packages/nestjs:
     dependencies:
