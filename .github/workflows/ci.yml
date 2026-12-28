@@ -32,22 +32,34 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm -r --filter './packages/*' --filter '!./packages/platforms/*' test
 
+  build-darwin:
+    needs: [rust-test, node-test]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo build --release --target aarch64-apple-darwin -p ferrum-bin
+      - run: cargo build --release --target x86_64-apple-darwin -p ferrum-bin
+      - run: |
+          node scripts/stage-platform-pkg.mjs darwin-arm64 target/aarch64-apple-darwin/release/ferrum-edge
+          node scripts/stage-platform-pkg.mjs darwin-x64 target/x86_64-apple-darwin/release/ferrum-edge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrum-bin-darwin-arm64
+          path: packages/platforms/darwin-arm64/bin/ferrum-edge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrum-bin-darwin-x64
+          path: packages/platforms/darwin-x64/bin/ferrum-edge
+
   build-binaries:
     needs: [rust-test, node-test]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - id: darwin-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            bin: ferrum-edge
-            use_zig: false
-          - id: darwin-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            bin: ferrum-edge
-            use_zig: false
           - id: linux-x64-gnu
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
