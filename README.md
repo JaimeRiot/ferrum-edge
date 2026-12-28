@@ -212,28 +212,44 @@ Before sending production traffic to a compiled route, validate contract parity 
 
 ```json
 {
+  "instance_id": "pod-edge-01",
   "listen_addr": "0.0.0.0:3000",
   "upstream_url": "http://127.0.0.1:3001",
   "manifest_path": "./dist/ferrum.manifest.json",
   "cache_max_bytes": 268435456,
   "ryow_window_ms": 1500,
+  "ryow_secret": "${FERRUM_RYOW_SECRET}",
   "shutdown_drain_secs": 10,
   "postgres": {
-    "dsn": "postgres://postgres:postgres@127.0.0.1:5432/app",
-    "max_connections": 32
+    "dsn": "postgres://postgres:postgres@db.example.com:5432/app",
+    "max_connections": 32,
+    "ssl_mode": "verify-full",
+    "ca_pem_path": "/etc/ssl/certs/pg-ca.crt"
   },
   "cdc": {
     "enabled": true,
-    "dsn": "postgres://postgres:postgres@127.0.0.1:5432/app",
+    "dsn": "postgres://postgres:postgres@db.example.com:5432/app",
     "publication_name": "ferrum_pub",
-    "slot_name": "ferrum_slot"
+    "slot_name": "ferrum_slot",
+    "per_replica_slot": true,
+    "drop_slot_on_shutdown": true,
+    "ssl_mode": "verify-full",
+    "ca_pem_path": "/etc/ssl/certs/pg-ca.crt"
+  },
+  "redis": {
+    "url": "redis://127.0.0.1:6379",
+    "key_prefix": "ferrum",
+    "l2_cache_enabled": true,
+    "distributed_rate_limit": true,
+    "op_timeout_ms": 150
   }
 }
 ```
 
 - **With Postgres CDC enabled:** set `wal_level = logical` on PostgreSQL so `pgoutput` invalidates affected tenant cache keys in real time even when external workers update rows.
+- **Multi-Replica GA Mode:** set `"cdc": { "per_replica_slot": true }` so each replica uses an isolated PostgreSQL-safe replication slot (dropped cleanly on `SIGTERM`), share `"ryow_secret"`, and optionally add `"redis"` for shared L2 cache (versioned by table/tenant epochs), cross-replica Pub/Sub L1 invalidation, automatic cross-replica RYOW, and distributed GCRA rate limiting with safe local fallback if Redis drops.
 - **Without CDC:** set `"cdc": { "enabled": false }` and rely on `@EdgeInvalidate([...])` + `ttlMs`/`swrMs`—zero Postgres WAL configuration needed.
-- **Observability:** `GET /_ferrum/health` (JSON status) and `GET /_ferrum/metrics` (Prometheus exposition), plus atomic manifest reload via `SIGHUP`.
+- **Observability:** `GET /_ferrum/health` (JSON status including `dbConnected`, `cdcConnected`, `redisConnected`, `instanceId`) and `GET /_ferrum/metrics` (Prometheus exposition), plus atomic manifest reload via `SIGHUP` and graceful drain on `SIGTERM`.
 
 ---
 
@@ -243,8 +259,8 @@ Before sending production traffic to a compiled route, validate contract parity 
 | :--- | :--- |
 | [`crates/ferrum-core`](crates/ferrum-core) | `EdgeConfig`, `FerrumManifest` v1.0 IR, canonical SHA-256 verification, NestJS error types |
 | [`crates/ferrum-auth`](crates/ferrum-auth) | JWT (`HS256`, PEM, `JWKS` auto-refresh) and lock-free GCRA rate limiter |
-| [`crates/ferrum-pool`](crates/ferrum-pool) | `deadpool-postgres` connection pool and health checks |
-| [`crates/ferrum-cache`](crates/ferrum-cache) | `moka` byte-bounded cache, tenant/table inverted indexes, SWR, ETag, `RyowTracker` |
+| [`crates/ferrum-pool`](crates/ferrum-pool) | `deadpool-postgres` connection pool (`rustls` TLS + health checks) |
+| [`crates/ferrum-cache`](crates/ferrum-cache) | `moka` byte-bounded L1 cache, epoch-guarded indexes, SWR, ETag, `RyowTracker`, optional Redis L2/PubSub/rate-limit coordinator |
 | [`crates/ferrum-cdc`](crates/ferrum-cdc) | `pgwire-replication` client + `pgoutput` binary decoder |
 | [`crates/ferrum-query`](crates/ferrum-query) | Native input validator + SQL compiler (`LEFT JOIN LATERAL` anti-N+1) |
 | [`crates/ferrum-proxy`](crates/ferrum-proxy) | Axum/Hyper edge router, proxy, shadow runner, canary routing, Prometheus metrics |

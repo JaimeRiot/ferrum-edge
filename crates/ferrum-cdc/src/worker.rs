@@ -3,14 +3,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrum_cache::ResponseCache;
+use ferrum_cache::{ClusterCoordinator, ResponseCache};
 use ferrum_core::{CdcConfig, PgSslMode};
 use ferrum_pool::build_rustls_connect;
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent, TlsConfig};
 use std::path::PathBuf;
+use tokio::task::JoinHandle;
 use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use url::Url;
 
 use crate::pgoutput::{decode_pgoutput, PgOutputEvent, RelationMeta};
@@ -26,23 +27,50 @@ impl CdcStatus {
     }
 }
 
+pub struct CdcWorkerHandle {
+    pub status: CdcStatus,
+    task: Option<JoinHandle<()>>,
+}
+
+impl CdcWorkerHandle {
+    pub async fn wait_shutdown(mut self) {
+        if let Some(handle) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
+    }
+}
+
 pub fn spawn_cdc_worker(
     cfg: CdcConfig,
+    instance_id: &str,
     cache: Arc<ResponseCache>,
+    cluster: Option<Arc<ClusterCoordinator>>,
     shutdown: CancellationToken,
-) -> CdcStatus {
+) -> CdcWorkerHandle {
     let status = CdcStatus::default();
     if !cfg.enabled || cfg.dsn.trim().is_empty() {
-        return status;
+        return CdcWorkerHandle { status, task: None };
     }
+    let mut resolved_cfg = cfg.clone();
+    resolved_cfg.slot_name = cfg.resolved_slot_name(instance_id);
+    let drop_on_shutdown = cfg.should_drop_slot_on_shutdown();
+
     let worker_status = status.clone();
-    tokio::spawn(async move {
-        let mut backoff_ms = cfg.reconnect_base_ms.max(100);
+    let task = tokio::spawn(async move {
+        let mut backoff_ms = resolved_cfg.reconnect_base_ms.max(100);
         loop {
             if shutdown.is_cancelled() {
                 break;
             }
-            match run_cdc_session(&cfg, &cache, &worker_status, &shutdown).await {
+            match run_cdc_session(
+                &resolved_cfg,
+                &cache,
+                cluster.as_deref(),
+                &worker_status,
+                &shutdown,
+            )
+            .await
+            {
                 Ok(()) => break,
                 Err(err) => {
                     worker_status.connected.store(false, Ordering::Relaxed);
@@ -53,16 +81,24 @@ pub fn spawn_cdc_worker(
                         _ = shutdown.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                     }
-                    backoff_ms = (backoff_ms * 2).min(cfg.reconnect_max_ms.max(1000));
+                    backoff_ms = (backoff_ms * 2).min(resolved_cfg.reconnect_max_ms.max(1000));
                 }
             }
         }
         worker_status.connected.store(false, Ordering::Relaxed);
+        if drop_on_shutdown {
+            if let Err(err) = drop_replication_slot(&resolved_cfg).await {
+                warn!(slot = %resolved_cfg.slot_name, error = %err, "Failed to drop ephemeral CDC slot on shutdown");
+            }
+        }
     });
-    status
+    CdcWorkerHandle {
+        status,
+        task: Some(task),
+    }
 }
 
-async fn ensure_publication_and_slot(cfg: &CdcConfig) -> Result<(), String> {
+async fn connect_pg_admin(cfg: &CdcConfig) -> Result<tokio_postgres::Client, String> {
     let ssl_mode = PgSslMode::resolve(cfg.ssl_mode, &cfg.dsn);
     let client = match ssl_mode {
         PgSslMode::Disable => {
@@ -90,6 +126,11 @@ async fn ensure_publication_and_slot(cfg: &CdcConfig) -> Result<(), String> {
             client
         }
     };
+    Ok(client)
+}
+
+async fn ensure_publication_and_slot(cfg: &CdcConfig) -> Result<(), String> {
+    let client = connect_pg_admin(cfg).await?;
 
     let pub_exists: bool = client
         .query_one(
@@ -104,11 +145,19 @@ async fn ensure_publication_and_slot(cfg: &CdcConfig) -> Result<(), String> {
             "CREATE PUBLICATION {} FOR ALL TABLES",
             quote_ident(&cfg.publication_name)
         );
-        client
-            .batch_execute(&sql)
-            .await
-            .map_err(|e| format!("failed to create publication: {e}"))?;
-        info!(publication = %cfg.publication_name, "Created PostgreSQL CDC publication");
+        match client.batch_execute(&sql).await {
+            Ok(()) => {
+                info!(publication = %cfg.publication_name, "Created PostgreSQL CDC publication");
+            }
+            Err(e) => {
+                // Multi-replica startup race: another replica may have created the publication simultaneously (42710)
+                let is_dup = e.code().map(|c| c.code() == "42710").unwrap_or(false)
+                    || e.to_string().contains("already exists");
+                if !is_dup {
+                    return Err(format!("failed to create publication: {e}"));
+                }
+            }
+        }
     }
 
     let slot_exists: bool = client
@@ -120,14 +169,56 @@ async fn ensure_publication_and_slot(cfg: &CdcConfig) -> Result<(), String> {
         .map_err(|e| format!("slot check failed: {e}"))?
         .get(0);
     if !slot_exists {
-        client
+        match client
             .query_one(
                 "SELECT pg_create_logical_replication_slot($1, 'pgoutput')",
                 &[&cfg.slot_name],
             )
             .await
-            .map_err(|e| format!("failed to create logical replication slot: {e}"))?;
-        info!(slot = %cfg.slot_name, "Created PostgreSQL logical replication slot");
+        {
+            Ok(_) => {
+                info!(slot = %cfg.slot_name, "Created PostgreSQL logical replication slot");
+            }
+            Err(e) => {
+                let is_dup = e.code().map(|c| c.code() == "42710").unwrap_or(false)
+                    || e.to_string().contains("already exists");
+                if !is_dup {
+                    return Err(format!("failed to create logical replication slot: {e}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn drop_replication_slot(cfg: &CdcConfig) -> Result<(), String> {
+    let client = connect_pg_admin(cfg).await?;
+    for attempt in 0..5 {
+        let active: Option<bool> = client
+            .query_opt(
+                "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+                &[&cfg.slot_name],
+            )
+            .await
+            .map_err(|e| format!("slot inspect failed: {e}"))?
+            .map(|r| r.get(0));
+        match active {
+            None => return Ok(()),
+            Some(false) => {
+                client
+                    .execute("SELECT pg_drop_replication_slot($1)", &[&cfg.slot_name])
+                    .await
+                    .map_err(|e| format!("pg_drop_replication_slot failed: {e}"))?;
+                info!(slot = %cfg.slot_name, "Dropped per-replica CDC slot on clean shutdown");
+                return Ok(());
+            }
+            Some(true) if attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Some(true) => {
+                return Err("replication slot remained active during shutdown window".into());
+            }
+        }
     }
     Ok(())
 }
@@ -135,6 +226,7 @@ async fn ensure_publication_and_slot(cfg: &CdcConfig) -> Result<(), String> {
 async fn run_cdc_session(
     cfg: &CdcConfig,
     cache: &Arc<ResponseCache>,
+    cluster: Option<&ClusterCoordinator>,
     status: &CdcStatus,
     shutdown: &CancellationToken,
 ) -> Result<(), String> {
@@ -155,6 +247,7 @@ async fn run_cdc_session(
     loop {
         let ev_opt = tokio::select! {
             _ = shutdown.cancelled() => {
+                drop(client);
                 info!("CDC worker shutting down cleanly");
                 return Ok(());
             }
@@ -194,7 +287,7 @@ async fn run_cdc_session(
                             }
                         }
                         PgOutputEvent::Commit => {
-                            flush_tx_invalidations(cache, &mut pending_tx_changes).await;
+                            flush_tx_invalidations(cache, cluster, &mut pending_tx_changes).await;
                         }
                         PgOutputEvent::Begin { .. } | PgOutputEvent::Unknown(_) => {}
                     }
@@ -202,7 +295,7 @@ async fn run_cdc_session(
                 client.update_applied_lsn(wal_end);
             }
             ReplicationEvent::Commit { .. } => {
-                flush_tx_invalidations(cache, &mut pending_tx_changes).await;
+                flush_tx_invalidations(cache, cluster, &mut pending_tx_changes).await;
             }
             ReplicationEvent::KeepAlive { wal_end, .. } => {
                 client.update_applied_lsn(wal_end);
@@ -217,10 +310,14 @@ async fn run_cdc_session(
 
 async fn flush_tx_invalidations(
     cache: &Arc<ResponseCache>,
+    cluster: Option<&ClusterCoordinator>,
     pending: &mut HashSet<(String, Option<String>)>,
 ) {
     for (table, tenant) in pending.drain() {
         let evicted = cache.invalidate_table(&table, tenant.as_deref()).await;
+        if let Some(c) = cluster {
+            c.broadcast_invalidation(&table, tenant.as_deref()).await;
+        }
         if evicted > 0 {
             debug!(%table, ?tenant, evicted, "CDC invalidated cached entries");
         }

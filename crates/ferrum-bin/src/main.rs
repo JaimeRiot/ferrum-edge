@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use ferrum_cache::ResponseCache;
-use ferrum_cdc::spawn_cdc_worker;
+use ferrum_cache::{ClusterCoordinator, ResponseCache};
+use ferrum_cdc::{spawn_cdc_worker, CdcWorkerHandle};
 use ferrum_core::{EdgeConfig, FerrumManifest};
 use ferrum_pool::PgPool;
 use ferrum_proxy::{serve, AppState};
@@ -92,6 +92,7 @@ async fn main() -> Result<()> {
                 edge_cfg.manifest_path = Some(m.to_string_lossy().into_owned());
             }
 
+            let instance_id = edge_cfg.ensure_instance_id();
             let loaded_manifest = load_manifest(edge_cfg.manifest_path.as_deref())?;
             let pool = match &edge_cfg.postgres {
                 Some(pg_cfg) if !pg_cfg.dsn.trim().is_empty() => Some(PgPool::from_config(pg_cfg)?),
@@ -101,17 +102,42 @@ async fn main() -> Result<()> {
             let cache = Arc::new(ResponseCache::new(edge_cfg.cache_max_bytes));
             let shutdown = CancellationToken::new();
 
-            let cdc_status = match &edge_cfg.cdc {
-                Some(cdc_cfg) if cdc_cfg.enabled => {
-                    spawn_cdc_worker(cdc_cfg.clone(), Arc::clone(&cache), shutdown.clone())
-                }
-                _ => Default::default(),
+            let cluster = match &edge_cfg.redis {
+                Some(redis_cfg) if !redis_cfg.url.trim().is_empty() => Some(
+                    ClusterCoordinator::connect(
+                        instance_id.clone(),
+                        redis_cfg.clone(),
+                        Arc::clone(&cache),
+                        shutdown.clone(),
+                    )
+                    .await?,
+                ),
+                _ => None,
             };
 
-            let state = AppState::build(edge_cfg, loaded_manifest, pool, cache, cdc_status)?;
+            let cdc_handle: Option<CdcWorkerHandle> = match &edge_cfg.cdc {
+                Some(cdc_cfg) if cdc_cfg.enabled => Some(spawn_cdc_worker(
+                    cdc_cfg.clone(),
+                    &instance_id,
+                    Arc::clone(&cache),
+                    cluster.clone(),
+                    shutdown.clone(),
+                )),
+                _ => None,
+            };
+            let cdc_status = cdc_handle
+                .as_ref()
+                .map(|h| h.status.clone())
+                .unwrap_or_default();
+
+            let state =
+                AppState::build(edge_cfg, loaded_manifest, pool, cache, cluster, cdc_status)?;
 
             spawn_signal_handlers(Arc::clone(&state), shutdown.clone());
             serve(state, shutdown).await?;
+            if let Some(handle) = cdc_handle {
+                handle.wait_shutdown().await;
+            }
             Ok(())
         }
     }
@@ -141,9 +167,21 @@ fn init_tracing(json_logs: bool) {
 }
 
 fn spawn_signal_handlers(state: Arc<AppState>, shutdown: CancellationToken) {
+    let ctrlc_shutdown = shutdown.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
-        shutdown.cancel();
+        ctrlc_shutdown.cancel();
+    });
+    let term_shutdown = shutdown;
+
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            sigterm.recv().await;
+            info!("SIGTERM received; initiating graceful shutdown");
+            term_shutdown.cancel();
+        }
     });
 
     #[cfg(unix)]

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,10 @@ pub struct ResponseCache {
     table_tenant_index: Arc<DashMap<(String, String), DashSet<String>>>,
     /// table -> cache keys without tenant scope (invalidated on any tenant change)
     table_global_index: Arc<DashMap<String, DashSet<String>>>,
+    /// global epoch incremented on full cache purge to block stale concurrent inserts
+    global_epoch: AtomicU64,
+    /// per-table epoch incremented on invalidation to prevent write-after-invalidate races
+    table_epochs: DashMap<String, AtomicU64>,
     /// active background SWR revalidations to coalesce stampedes
     revalidating: DashSet<String>,
 }
@@ -110,6 +115,8 @@ impl ResponseCache {
             table_all_index,
             table_tenant_index,
             table_global_index,
+            global_epoch: AtomicU64::new(0),
+            table_epochs: DashMap::new(),
             revalidating: DashSet::new(),
         }
     }
@@ -137,6 +144,68 @@ impl ResponseCache {
         self.revalidating.remove(key);
     }
 
+    pub fn snapshot_epochs(&self, tables: &[String]) -> (u64, Vec<(String, u64)>) {
+        let g = self.global_epoch.load(Ordering::SeqCst);
+        let t = tables
+            .iter()
+            .map(|tbl| {
+                let norm = tbl.to_ascii_lowercase();
+                let val = self
+                    .table_epochs
+                    .get(&norm)
+                    .map(|v| v.load(Ordering::SeqCst))
+                    .unwrap_or(0);
+                (norm, val)
+            })
+            .collect();
+        (g, t)
+    }
+
+    /// Inserts into L1 only if no invalidation occurred since `snapshot` was taken.
+    /// Returns `(entry, true)` if stored, or `(entry, false)` if skipped to avoid stale poisoning.
+    pub async fn insert_if_epochs_match(
+        &self,
+        params: CacheInsert<'_>,
+        snapshot: &(u64, Vec<(String, u64)>),
+    ) -> (Arc<CachedResponse>, bool) {
+        let CacheInsert {
+            key,
+            status,
+            headers,
+            body,
+            ttl,
+            swr,
+            tables,
+            tenant_id,
+        } = params;
+        let etag = compute_etag(&body);
+        let filtered_headers = filter_cacheable_headers(headers);
+        let entry = Arc::new(CachedResponse {
+            status,
+            headers: filtered_headers,
+            body,
+            etag,
+            created_at: Instant::now(),
+            ttl,
+            swr,
+            tables,
+            tenant_id,
+        });
+
+        let unchanged = self.global_epoch.load(Ordering::SeqCst) == snapshot.0
+            && snapshot.1.iter().all(|(norm, expected)| {
+                self.table_epochs
+                    .get(norm)
+                    .map(|v| v.load(Ordering::SeqCst))
+                    .unwrap_or(0)
+                    == *expected
+            });
+        if unchanged {
+            self.index_and_store(key, Arc::clone(&entry)).await;
+        }
+        (entry, unchanged)
+    }
+
     pub async fn insert(&self, params: CacheInsert<'_>) -> Arc<CachedResponse> {
         let CacheInsert {
             key,
@@ -158,17 +227,26 @@ impl ResponseCache {
             created_at: Instant::now(),
             ttl,
             swr,
-            tables: tables.clone(),
-            tenant_id: tenant_id.clone(),
+            tables,
+            tenant_id,
         });
+        self.index_and_store(key, Arc::clone(&entry)).await;
+        entry
+    }
 
-        for table in &tables {
+    /// Inserts a prebuilt `CachedResponse` (e.g. promoted from Redis L2) into L1 and inverted indexes.
+    pub async fn insert_prebuilt(&self, key: String, entry: Arc<CachedResponse>) {
+        self.index_and_store(key, entry).await;
+    }
+
+    async fn index_and_store(&self, key: String, entry: Arc<CachedResponse>) {
+        for table in &entry.tables {
             let norm = table.to_ascii_lowercase();
             self.table_all_index
                 .entry(norm.clone())
                 .or_default()
                 .insert(key.clone());
-            if let Some(tid) = &tenant_id {
+            if let Some(tid) = &entry.tenant_id {
                 self.table_tenant_index
                     .entry((norm, tid.clone()))
                     .or_default()
@@ -180,15 +258,17 @@ impl ResponseCache {
                     .insert(key.clone());
             }
         }
-
-        self.inner.insert(key, Arc::clone(&entry)).await;
-        entry
+        self.inner.insert(key, entry).await;
     }
 
     /// Invalidates all entries linked to `table`, optionally scoped to `tenant_id`.
     /// When `tenant_id` is None, all entries for `table` across all tenants are invalidated.
     pub async fn invalidate_table(&self, table: &str, tenant_id: Option<&str>) -> usize {
         let norm = table.to_ascii_lowercase();
+        self.table_epochs
+            .entry(norm.clone())
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::SeqCst);
         let mut keys_to_evict = Vec::new();
 
         match tenant_id {
@@ -226,6 +306,7 @@ impl ResponseCache {
     }
 
     pub fn invalidate_all(&self) {
+        self.global_epoch.fetch_add(1, Ordering::SeqCst);
         self.inner.invalidate_all();
         self.table_all_index.clear();
         self.table_tenant_index.clear();

@@ -1,17 +1,20 @@
 use std::collections::HashMap;
 
 use ferrum_core::{FerrumManifest, HttpMethod, RouteSpec};
+use ferrum_query::CompiledValidation;
 use http::Method;
 
 #[derive(Debug, Clone)]
 pub struct RouteMatch<'a> {
     pub route: &'a RouteSpec,
+    pub validation: Option<&'a CompiledValidation>,
     pub params: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
 struct CompiledEntry {
     spec: RouteSpec,
+    validation: Option<CompiledValidation>,
     segments: Vec<Segment>,
 }
 
@@ -43,8 +46,10 @@ impl CompiledRouter {
                         }
                     })
                     .collect();
+                let validation = r.validation_ir.clone().map(CompiledValidation::compile);
                 CompiledEntry {
                     spec: r.clone(),
+                    validation,
                     segments,
                 }
             })
@@ -99,6 +104,7 @@ impl CompiledRouter {
             if matched {
                 return Some(RouteMatch {
                     route: &entry.spec,
+                    validation: entry.validation.as_ref(),
                     params,
                 });
             }

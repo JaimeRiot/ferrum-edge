@@ -16,12 +16,12 @@ use bytes::Bytes;
 use ferrum_auth::{AuthIdentity, GcraRateLimiter, JwtVerifier};
 use ferrum_cache::{
     build_cache_key, store::apply_cached_headers, store::is_response_cacheable, CacheInsert,
-    CacheKeyInput, CacheLookup, ResponseCache, RyowTracker,
+    CacheKeyInput, CacheLookup, ClusterCoordinator, ResponseCache, RyowTracker,
 };
 use ferrum_cdc::CdcStatus;
 use ferrum_core::{EdgeConfig, FerrumError, FerrumManifest, RouteMode, RouteSpec};
 use ferrum_pool::PgPool;
-use ferrum_query::{execute_query_ir, validate_request_inputs};
+use ferrum_query::{execute_query_ir, validate_request_inputs_compiled, CompiledValidation};
 use futures_util::{SinkExt, StreamExt};
 use metrics::{counter, histogram};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -48,6 +48,7 @@ pub struct AppState {
     pub jwt: Arc<JwtVerifier>,
     pub rate_limiter: Arc<GcraRateLimiter>,
     pub cache: Arc<ResponseCache>,
+    pub cluster: Option<Arc<ClusterCoordinator>>,
     pub ryow: Arc<RyowTracker>,
     pub pool: Option<PgPool>,
     pub cdc_status: CdcStatus,
@@ -63,6 +64,7 @@ impl AppState {
         manifest: FerrumManifest,
         pool: Option<PgPool>,
         cache: Arc<ResponseCache>,
+        cluster: Option<Arc<ClusterCoordinator>>,
         cdc_status: CdcStatus,
     ) -> Result<Arc<Self>, FerrumError> {
         let prometheus = PrometheusBuilder::new()
@@ -90,6 +92,7 @@ impl AppState {
             jwt,
             rate_limiter: Arc::new(GcraRateLimiter::new(100_000)),
             cache,
+            cluster,
             ryow,
             pool,
             cdc_status,
@@ -154,10 +157,12 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
     let manifest = state.manifest.load();
     let payload = json!({
         "status": if db_ok { "ok" } else { "degraded" },
+        "instanceId": state.config.instance_id,
         "manifestVersion": manifest.version,
         "routesCount": manifest.routes.len(),
         "cacheEntries": state.cache.entry_count(),
         "cdcConnected": state.cdc_status.is_connected(),
+        "redisConnected": state.cluster.as_ref().map(|c| c.is_connected()),
         "dbConnected": db_ok,
     });
     let code = if db_ok {
@@ -262,14 +267,27 @@ async fn handle_edge_request(
             .as_ref()
             .and_then(|i| i.subject.clone())
             .unwrap_or_else(|| peer_addr.ip().to_string());
-        let decision = state
-            .rate_limiter
-            .check(&format!("{path}:{rl_key}"), rl_rps, rl_burst);
-        if !decision.allowed {
-            let mut resp = error_response(&FerrumError::RateLimited {
-                retry_after_secs: decision.retry_after_secs,
-            });
-            if let Ok(v) = HeaderValue::from_str(&decision.retry_after_secs.to_string()) {
+        let scoped_rl_key = format!("{path}:{rl_key}");
+        let (allowed, retry_after_secs) = match &state.cluster {
+            Some(cluster) => {
+                if let Some(dist) = cluster
+                    .check_rate_limit(&scoped_rl_key, rl_rps, rl_burst)
+                    .await
+                {
+                    (dist.allowed, dist.retry_after_secs)
+                } else {
+                    let local = state.rate_limiter.check(&scoped_rl_key, rl_rps, rl_burst);
+                    (local.allowed, local.retry_after_secs)
+                }
+            }
+            None => {
+                let local = state.rate_limiter.check(&scoped_rl_key, rl_rps, rl_burst);
+                (local.allowed, local.retry_after_secs)
+            }
+        };
+        if !allowed {
+            let mut resp = error_response(&FerrumError::RateLimited { retry_after_secs });
+            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
                 resp.headers_mut().insert(http::header::RETRY_AFTER, v);
             }
             return resp;
@@ -291,13 +309,21 @@ async fn handle_edge_request(
         .unwrap_or_else(|| peer_addr.ip().to_string());
 
     if is_mutation {
-        state.ryow.record_write(&subject_key);
         let mut resp = proxy_to_upstream(&state, req, &traceparent).await;
         if resp.status().is_success() {
+            state.ryow.record_write(&subject_key);
+            if let Some(cluster) = &state.cluster {
+                cluster
+                    .record_ryow(&subject_key, state.config.ryow_window_ms)
+                    .await;
+            }
             if let Some(m) = &matched {
                 let tid = identity.as_ref().and_then(|i| i.tenant_id.as_deref());
                 for tbl in &m.route.invalidate_tables {
                     state.cache.invalidate_table(tbl, tid).await;
+                    if let Some(cluster) = &state.cluster {
+                        cluster.broadcast_invalidation(tbl, tid).await;
+                    }
                 }
             }
             if let Ok(v) = HeaderValue::from_str(&state.ryow.mint_token(&subject_key)) {
@@ -313,7 +339,12 @@ async fn handle_edge_request(
         if let Some(m) = &matched {
             let route = m.route;
             let ryow_header = headers.get("x-ferrum-ryow").and_then(|v| v.to_str().ok());
-            let bypass_cache = state.ryow.should_bypass(Some(&subject_key), ryow_header);
+            let mut bypass_cache = state.ryow.should_bypass(Some(&subject_key), ryow_header);
+            if !bypass_cache {
+                if let Some(cluster) = &state.cluster {
+                    bypass_cache = cluster.has_ryow(&subject_key).await;
+                }
+            }
 
             // Phase 2: Compiled Direct Execution (with Shadow & Canary support)
             if route.mode == RouteMode::CompiledDirect {
@@ -329,6 +360,7 @@ async fn handle_edge_request(
                         match handle_compiled_direct(
                             &state,
                             route,
+                            m.validation,
                             &path,
                             query_str.as_deref(),
                             &m.params,
@@ -379,15 +411,16 @@ async fn handle_edge_request(
                             HeaderName::from_static("x-ferrum-mode"),
                             HeaderValue::from_static("shadow"),
                         );
-                        spawn_shadow_verification(
-                            Arc::clone(&state),
-                            route.clone(),
-                            m.params.clone(),
+                        spawn_shadow_verification(ShadowContext {
+                            state: Arc::clone(&state),
+                            route: route.clone(),
+                            validation: m.validation.cloned(),
+                            params: m.params.clone(),
                             raw_query,
-                            identity.clone(),
-                            upstream_resp.status(),
-                            maybe_body,
-                        );
+                            identity: identity.clone(),
+                            upstream_status: upstream_resp.status(),
+                            upstream_body: maybe_body,
+                        });
                         record_metrics(
                             &method,
                             &path,
@@ -469,6 +502,61 @@ async fn handle_edge_request(
                                 return r;
                             }
                             CacheLookup::Miss => {
+                                if let Some(cluster) = &state.cluster {
+                                    if let Some(l2_entry) = cluster
+                                        .get_l2(
+                                            &cache_key,
+                                            &policy.depends_on_tables,
+                                            tenant_id.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        if !l2_entry.ttl.is_zero() {
+                                            state
+                                                .cache
+                                                .insert_prebuilt(
+                                                    cache_key.clone(),
+                                                    Arc::clone(&l2_entry),
+                                                )
+                                                .await;
+                                            if is_etag_match(&headers, &l2_entry.etag) {
+                                                let mut r = Response::new(Body::empty());
+                                                *r.status_mut() = StatusCode::NOT_MODIFIED;
+                                                r.headers_mut().insert(
+                                                    HeaderName::from_static("x-ferrum-cache"),
+                                                    HeaderValue::from_static("HIT-L2-304"),
+                                                );
+                                                record_metrics(
+                                                    &method,
+                                                    &path,
+                                                    StatusCode::NOT_MODIFIED,
+                                                    "cache-hit-l2",
+                                                    start,
+                                                );
+                                                return r;
+                                            }
+                                            let mut r =
+                                                Response::new(Body::from(l2_entry.body.clone()));
+                                            *r.status_mut() = l2_entry.status;
+                                            apply_cached_headers(r.headers_mut(), &l2_entry);
+                                            r.headers_mut().insert(
+                                                HeaderName::from_static("x-ferrum-cache"),
+                                                HeaderValue::from_static("HIT-L2"),
+                                            );
+                                            record_metrics(
+                                                &method,
+                                                &path,
+                                                l2_entry.status,
+                                                "cache-hit-l2",
+                                                start,
+                                            );
+                                            return r;
+                                        }
+                                    }
+                                }
+
+                                let epoch_snap =
+                                    state.cache.snapshot_epochs(&policy.depends_on_tables);
                                 let (mut resp, maybe_body) =
                                     proxy_and_buffer_if_cacheable(&state, req, &traceparent).await;
                                 if let Some(body) = maybe_body {
@@ -477,21 +565,29 @@ async fn handle_edge_request(
                                         resp.headers(),
                                         policy.scope_by_user || user_scope.is_some(),
                                     ) {
-                                        let entry = state
+                                        let (entry, stored) = state
                                             .cache
-                                            .insert(CacheInsert {
-                                                key: cache_key,
-                                                status: resp.status(),
-                                                headers: resp.headers(),
-                                                body,
-                                                ttl: Duration::from_millis(policy.ttl_ms),
-                                                swr: Duration::from_millis(
-                                                    policy.swr_ms.unwrap_or(0),
-                                                ),
-                                                tables: policy.depends_on_tables.clone(),
-                                                tenant_id,
-                                            })
+                                            .insert_if_epochs_match(
+                                                CacheInsert {
+                                                    key: cache_key.clone(),
+                                                    status: resp.status(),
+                                                    headers: resp.headers(),
+                                                    body,
+                                                    ttl: Duration::from_millis(policy.ttl_ms),
+                                                    swr: Duration::from_millis(
+                                                        policy.swr_ms.unwrap_or(0),
+                                                    ),
+                                                    tables: policy.depends_on_tables.clone(),
+                                                    tenant_id,
+                                                },
+                                                &epoch_snap,
+                                            )
                                             .await;
+                                        if stored {
+                                            if let Some(cluster) = &state.cluster {
+                                                cluster.put_l2(&cache_key, &entry).await;
+                                            }
+                                        }
                                         if let Ok(etag_v) = HeaderValue::from_str(&entry.etag) {
                                             resp.headers_mut().insert(http::header::ETAG, etag_v);
                                         }
@@ -524,6 +620,7 @@ async fn handle_edge_request(
 async fn handle_compiled_direct(
     state: &Arc<AppState>,
     route: &RouteSpec,
+    validation: Option<&CompiledValidation>,
     actual_path: &str,
     actual_query: Option<&str>,
     params: &HashMap<String, String>,
@@ -534,7 +631,7 @@ async fn handle_compiled_direct(
     query_ir: &ferrum_core::QueryIr,
     bypass_cache: bool,
 ) -> Result<Response, FerrumError> {
-    let validated = match validate_request_inputs(route.validation_ir.as_ref(), params, raw_query) {
+    let validated = match validate_request_inputs_compiled(validation, params, raw_query) {
         Ok(v) => v,
         Err(err) => return Ok(error_response(&err)),
     };
@@ -557,7 +654,7 @@ async fn handle_compiled_direct(
     });
 
     if !bypass_cache {
-        if let Some((key, _, _)) = &cache_entry_meta {
+        if let Some((key, policy, tid)) = &cache_entry_meta {
             if let CacheLookup::Hit(entry) = state.cache.get(key).await {
                 let mut r = Response::new(Body::from(entry.body.clone()));
                 *r.status_mut() = entry.status;
@@ -568,8 +665,33 @@ async fn handle_compiled_direct(
                 );
                 return Ok(r);
             }
+            if let Some(cluster) = &state.cluster {
+                if let Some(l2_entry) = cluster
+                    .get_l2(key, &policy.depends_on_tables, tid.as_deref())
+                    .await
+                {
+                    if !l2_entry.ttl.is_zero() {
+                        state
+                            .cache
+                            .insert_prebuilt(key.clone(), Arc::clone(&l2_entry))
+                            .await;
+                        let mut r = Response::new(Body::from(l2_entry.body.clone()));
+                        *r.status_mut() = l2_entry.status;
+                        apply_cached_headers(r.headers_mut(), &l2_entry);
+                        r.headers_mut().insert(
+                            HeaderName::from_static("x-ferrum-mode"),
+                            HeaderValue::from_static("compiled-direct-hit"),
+                        );
+                        return Ok(r);
+                    }
+                }
+            }
         }
     }
+
+    let epoch_snap = cache_entry_meta
+        .as_ref()
+        .map(|(_, policy, _)| state.cache.snapshot_epochs(&policy.depends_on_tables));
 
     match execute_query_ir(pool, query_ir, &validated, identity).await {
         Ok(json_bytes) => {
@@ -583,20 +705,28 @@ async fn handle_compiled_direct(
                 HeaderName::from_static("x-ferrum-mode"),
                 HeaderValue::from_static("compiled-direct"),
             );
-            if let Some((key, policy, tid)) = cache_entry_meta {
-                state
+            if let (Some((key, policy, tid)), Some(snap)) = (cache_entry_meta, epoch_snap) {
+                let (entry, stored) = state
                     .cache
-                    .insert(CacheInsert {
-                        key,
-                        status: StatusCode::OK,
-                        headers: r.headers(),
-                        body: json_bytes,
-                        ttl: Duration::from_millis(policy.ttl_ms),
-                        swr: Duration::from_millis(policy.swr_ms.unwrap_or(0)),
-                        tables: policy.depends_on_tables.clone(),
-                        tenant_id: tid,
-                    })
+                    .insert_if_epochs_match(
+                        CacheInsert {
+                            key: key.clone(),
+                            status: StatusCode::OK,
+                            headers: r.headers(),
+                            body: json_bytes,
+                            ttl: Duration::from_millis(policy.ttl_ms),
+                            swr: Duration::from_millis(policy.swr_ms.unwrap_or(0)),
+                            tables: policy.depends_on_tables.clone(),
+                            tenant_id: tid,
+                        },
+                        &snap,
+                    )
                     .await;
+                if stored {
+                    if let Some(cluster) = &state.cluster {
+                        cluster.put_l2(&key, &entry).await;
+                    }
+                }
             }
             Ok(r)
         }
@@ -609,15 +739,28 @@ async fn handle_compiled_direct(
     }
 }
 
-fn spawn_shadow_verification(
+struct ShadowContext {
     state: Arc<AppState>,
     route: RouteSpec,
+    validation: Option<CompiledValidation>,
     params: HashMap<String, String>,
     raw_query: HashMap<String, String>,
     identity: Option<AuthIdentity>,
     upstream_status: StatusCode,
     upstream_body: Option<Bytes>,
-) {
+}
+
+fn spawn_shadow_verification(ctx: ShadowContext) {
+    let ShadowContext {
+        state,
+        route,
+        validation,
+        params,
+        raw_query,
+        identity,
+        upstream_status,
+        upstream_body,
+    } = ctx;
     let Ok(permit) = state.shadow_semaphore.clone().try_acquire_owned() else {
         return;
     };
@@ -626,8 +769,8 @@ fn spawn_shadow_verification(
         let (Some(query_ir), Some(pool)) = (&route.query_ir, &state.pool) else {
             return;
         };
-        let validated = match validate_request_inputs(
-            route.validation_ir.as_ref(),
+        let validated = match validate_request_inputs_compiled(
+            validation.as_ref(),
             &params,
             &raw_query,
         ) {
@@ -874,6 +1017,7 @@ fn spawn_swr_revalidation(
         }
         builder = builder.header("traceparent", traceparent);
 
+        let epoch_snap = state.cache.snapshot_epochs(&policy.depends_on_tables);
         if let Ok(resp) = builder.send().await {
             let status = resp.status();
             let resp_headers = resp.headers().clone();
@@ -888,19 +1032,27 @@ fn spawn_swr_revalidation(
                     if body.len() as u64 <= MAX_BUFFERABLE_BODY_BYTES
                         && is_response_cacheable(status, &resp_headers, policy.scope_by_user)
                     {
-                        state
+                        let (entry, stored) = state
                             .cache
-                            .insert(CacheInsert {
-                                key: cache_key.clone(),
-                                status,
-                                headers: &resp_headers,
-                                body,
-                                ttl: Duration::from_millis(policy.ttl_ms),
-                                swr: Duration::from_millis(policy.swr_ms.unwrap_or(0)),
-                                tables: policy.depends_on_tables.clone(),
-                                tenant_id,
-                            })
+                            .insert_if_epochs_match(
+                                CacheInsert {
+                                    key: cache_key.clone(),
+                                    status,
+                                    headers: &resp_headers,
+                                    body,
+                                    ttl: Duration::from_millis(policy.ttl_ms),
+                                    swr: Duration::from_millis(policy.swr_ms.unwrap_or(0)),
+                                    tables: policy.depends_on_tables.clone(),
+                                    tenant_id,
+                                },
+                                &epoch_snap,
+                            )
                             .await;
+                        if stored {
+                            if let Some(cluster) = &state.cluster {
+                                cluster.put_l2(&cache_key, &entry).await;
+                            }
+                        }
                     }
                 }
             }

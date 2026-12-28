@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Top-level runtime configuration for the FerrumEdge Rust daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EdgeConfig {
+    /// Stable replica/pod identifier (auto-resolved from env or UUID if unset).
+    pub instance_id: Option<String>,
     /// Address to bind the public HTTP edge listener (e.g. "0.0.0.0:3000").
     pub listen_addr: String,
     /// Upstream NestJS HTTP address (e.g. "http://127.0.0.1:3001").
@@ -24,6 +27,8 @@ pub struct EdgeConfig {
     pub postgres: Option<PoolConfig>,
     /// Optional PostgreSQL CDC logical replication configuration.
     pub cdc: Option<CdcConfig>,
+    /// Optional Redis configuration for multi-replica L2 cache, RYOW, Pub/Sub invalidation, and rate limiting.
+    pub redis: Option<RedisConfig>,
     /// Edge JWT authentication configuration.
     pub auth: AuthConfig,
     /// Edge rate limiting defaults.
@@ -33,6 +38,7 @@ pub struct EdgeConfig {
 impl Default for EdgeConfig {
     fn default() -> Self {
         Self {
+            instance_id: None,
             listen_addr: "0.0.0.0:3000".to_string(),
             upstream_url: "http://127.0.0.1:3001".to_string(),
             manifest_path: None,
@@ -43,9 +49,37 @@ impl Default for EdgeConfig {
             upstream_timeout_ms: 30_000,
             postgres: None,
             cdc: None,
+            redis: None,
             auth: AuthConfig::default(),
             rate_limit: RateLimitConfig::default(),
         }
+    }
+}
+
+impl EdgeConfig {
+    /// Resolves a stable `instance_id` once for this daemon (explicit -> env -> random short UUID).
+    pub fn ensure_instance_id(&mut self) -> String {
+        if let Some(id) = &self.instance_id {
+            if !id.trim().is_empty() {
+                return id.trim().to_string();
+            }
+        }
+        let resolved = std::env::var("FERRUM_INSTANCE_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("POD_NAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| format!("inst_{}", &Uuid::new_v4().simple().to_string()[..8]));
+        self.instance_id = Some(resolved.clone());
+        resolved
     }
 }
 
@@ -114,6 +148,10 @@ pub struct CdcConfig {
     pub dsn: String,
     pub publication_name: String,
     pub slot_name: String,
+    /// When true (or when `slot_name` contains `{instance}`), creates an isolated slot per replica.
+    pub per_replica_slot: bool,
+    /// Drop the replication slot cleanly on SIGTERM/SIGINT shutdown (defaults to `per_replica_slot`).
+    pub drop_slot_on_shutdown: Option<bool>,
     pub reconnect_base_ms: u64,
     pub reconnect_max_ms: u64,
     pub ssl_mode: Option<PgSslMode>,
@@ -127,10 +165,90 @@ impl Default for CdcConfig {
             dsn: String::new(),
             publication_name: "ferrum_pub".to_string(),
             slot_name: "ferrum_slot".to_string(),
+            per_replica_slot: false,
+            drop_slot_on_shutdown: None,
             reconnect_base_ms: 250,
             reconnect_max_ms: 15_000,
             ssl_mode: None,
             ca_pem_path: None,
+        }
+    }
+}
+
+impl CdcConfig {
+    /// Resolves a PostgreSQL-safe logical replication slot identifier (`[a-z0-9_]`, max 63 chars).
+    pub fn resolved_slot_name(&self, instance_id: &str) -> String {
+        let sanitized_inst: String = instance_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let inst_part = if sanitized_inst.is_empty() {
+            "replica".to_string()
+        } else {
+            sanitized_inst
+        };
+
+        let raw = if self.slot_name.contains("{instance}") {
+            self.slot_name.replace("{instance}", &inst_part)
+        } else if self.per_replica_slot {
+            format!("{}_{}", self.slot_name, inst_part)
+        } else {
+            self.slot_name.clone()
+        };
+
+        let mut pg_safe: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if pg_safe.is_empty() {
+            pg_safe = "ferrum_slot".to_string();
+        }
+        if pg_safe.len() > 63 {
+            pg_safe.truncate(63);
+        }
+        pg_safe
+    }
+
+    pub fn should_drop_slot_on_shutdown(&self) -> bool {
+        self.drop_slot_on_shutdown.unwrap_or(self.per_replica_slot)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RedisConfig {
+    /// Redis / Valkey URL (e.g. "redis://127.0.0.1:6379" or "rediss://...").
+    pub url: String,
+    /// Namespace prefix for all FerrumEdge keys and Pub/Sub channels.
+    pub key_prefix: String,
+    /// Share L2 response cache entries across replicas via Redis.
+    pub l2_cache_enabled: bool,
+    /// Enforce shared rate-limit quotas across replicas via Redis (falls back locally on error).
+    pub distributed_rate_limit: bool,
+    /// Per-operation timeout in milliseconds before falling back locally.
+    pub op_timeout_ms: u64,
+}
+
+impl Default for RedisConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            key_prefix: "ferrum".to_string(),
+            l2_cache_enabled: true,
+            distributed_rate_limit: true,
+            op_timeout_ms: 150,
         }
     }
 }
@@ -182,5 +300,30 @@ impl Default for RateLimitConfig {
             requests_per_second: 100,
             burst_size: 200,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_pg_safe_per_replica_slot_names() {
+        let cfg = CdcConfig {
+            slot_name: "ferrum_slot".into(),
+            per_replica_slot: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.resolved_slot_name("Pod-East-01"),
+            "ferrum_slot_pod_east_01"
+        );
+
+        let long_id = "k8s-deployment-abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let resolved = cfg.resolved_slot_name(long_id);
+        assert!(resolved.len() <= 63);
+        assert!(resolved
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
     }
 }

@@ -2,7 +2,9 @@ pub mod config;
 pub mod error;
 pub mod manifest;
 
-pub use config::{AuthConfig, CdcConfig, EdgeConfig, PgSslMode, PoolConfig, RateLimitConfig};
+pub use config::{
+    AuthConfig, CdcConfig, EdgeConfig, PgSslMode, PoolConfig, RateLimitConfig, RedisConfig,
+};
 pub use error::{FerrumError, NestErrorBody};
 pub use manifest::{
     CachePolicy, ColumnSelection, FerrumManifest, FieldRule, FieldType, FilterNode, FilterOp,

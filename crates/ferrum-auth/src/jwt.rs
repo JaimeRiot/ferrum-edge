@@ -39,6 +39,7 @@ pub struct JwtVerifier {
     jwks_keys: Arc<ArcSwap<HashMap<String, KeyMaterial>>>,
     static_key: Option<KeyMaterial>,
     last_jwks_refresh: Arc<Mutex<Instant>>,
+    last_kid_miss_refresh: Arc<Mutex<Instant>>,
 }
 
 impl JwtVerifier {
@@ -77,6 +78,7 @@ impl JwtVerifier {
             jwks_keys: Arc::new(ArcSwap::from_pointee(HashMap::new())),
             static_key,
             last_jwks_refresh: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(3600))),
+            last_kid_miss_refresh: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(3600))),
         })
     }
 
@@ -85,12 +87,29 @@ impl JwtVerifier {
     }
 
     pub async fn refresh_jwks(&self) -> Result<(), FerrumError> {
+        self.refresh_jwks_inner(false).await
+    }
+
+    async fn refresh_jwks_on_unknown_kid(&self) -> Result<(), FerrumError> {
+        let mut kid_guard = self.last_kid_miss_refresh.lock().await;
+        if kid_guard.elapsed() < Duration::from_secs(1) && !self.jwks_keys.load().is_empty() {
+            return Ok(());
+        }
+        let res = self.refresh_jwks_inner(true).await;
+        if res.is_ok() {
+            *kid_guard = Instant::now();
+        }
+        res
+    }
+
+    async fn refresh_jwks_inner(&self, force: bool) -> Result<(), FerrumError> {
         let Some(url) = &self.config.jwks_url else {
             return Ok(());
         };
         let mut guard = self.last_jwks_refresh.lock().await;
-        // Rate-limit on-demand refreshes to at most once every 10 seconds
-        if guard.elapsed() < Duration::from_secs(10) && !self.jwks_keys.load().is_empty() {
+        // Rate-limit routine refreshes to at most once every 10 seconds unless rotating kid
+        if !force && guard.elapsed() < Duration::from_secs(10) && !self.jwks_keys.load().is_empty()
+        {
             return Ok(());
         }
 
@@ -182,7 +201,7 @@ impl JwtVerifier {
                 found.clone()
             } else {
                 drop(cached);
-                self.refresh_jwks().await?;
+                self.refresh_jwks_on_unknown_kid().await?;
                 self.jwks_keys
                     .load()
                     .get(kid)

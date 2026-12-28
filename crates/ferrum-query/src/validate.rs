@@ -32,13 +32,45 @@ impl TypedInput {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CompiledValidation {
+    pub ir: ValidationIr,
+    patterns: HashMap<String, Regex>,
+}
+
+impl CompiledValidation {
+    /// Precompiles all regex constraints in `ValidationIr` once at manifest load.
+    pub fn compile(ir: ValidationIr) -> Self {
+        let mut patterns = HashMap::new();
+        for rule in ir.params.iter().chain(ir.query.iter()) {
+            if let Some(pat) = &rule.pattern {
+                if !patterns.contains_key(pat) {
+                    if let Ok(re) = Regex::new(pat) {
+                        patterns.insert(pat.clone(), re);
+                    }
+                }
+            }
+        }
+        Self { ir, patterns }
+    }
+}
+
 pub fn validate_request_inputs(
     ir: Option<&ValidationIr>,
     raw_params: &HashMap<String, String>,
     raw_query: &HashMap<String, String>,
 ) -> Result<ValidatedInputs, FerrumError> {
+    let compiled = ir.cloned().map(CompiledValidation::compile);
+    validate_request_inputs_compiled(compiled.as_ref(), raw_params, raw_query)
+}
+
+pub fn validate_request_inputs_compiled(
+    compiled: Option<&CompiledValidation>,
+    raw_params: &HashMap<String, String>,
+    raw_query: &HashMap<String, String>,
+) -> Result<ValidatedInputs, FerrumError> {
     let mut out = ValidatedInputs::default();
-    let Some(spec) = ir else {
+    let Some(spec) = compiled else {
         for (k, v) in raw_params {
             out.params.insert(k.clone(), TypedInput::String(v.clone()));
         }
@@ -49,8 +81,12 @@ pub fn validate_request_inputs(
     };
 
     let mut errors = Vec::new();
-    for rule in &spec.params {
-        match validate_field(rule, raw_params.get(&rule.name).map(String::as_str)) {
+    for rule in &spec.ir.params {
+        match validate_field(
+            rule,
+            raw_params.get(&rule.name).map(String::as_str),
+            &spec.patterns,
+        ) {
             Ok(Some(val)) => {
                 out.params.insert(rule.name.clone(), val);
             }
@@ -59,8 +95,12 @@ pub fn validate_request_inputs(
         }
     }
 
-    for rule in &spec.query {
-        match validate_field(rule, raw_query.get(&rule.name).map(String::as_str)) {
+    for rule in &spec.ir.query {
+        match validate_field(
+            rule,
+            raw_query.get(&rule.name).map(String::as_str),
+            &spec.patterns,
+        ) {
             Ok(Some(val)) => {
                 out.query.insert(rule.name.clone(), val);
             }
@@ -76,7 +116,11 @@ pub fn validate_request_inputs(
     Ok(out)
 }
 
-fn validate_field(rule: &FieldRule, raw: Option<&str>) -> Result<Option<TypedInput>, Vec<String>> {
+fn validate_field(
+    rule: &FieldRule,
+    raw: Option<&str>,
+    patterns: &HashMap<String, Regex>,
+) -> Result<Option<TypedInput>, Vec<String>> {
     let raw_trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
     let Some(val_str) = raw_trimmed else {
         if let Some(default_val) = &rule.default_value {
@@ -91,7 +135,7 @@ fn validate_field(rule: &FieldRule, raw: Option<&str>) -> Result<Option<TypedInp
     let mut errors = Vec::new();
     let parsed = match &rule.field_type {
         FieldType::String => {
-            check_string_constraints(rule, val_str, &mut errors);
+            check_string_constraints(rule, val_str, patterns, &mut errors);
             Some(TypedInput::String(val_str.to_string()))
         }
         FieldType::Int => match val_str.parse::<i64>() {
@@ -163,7 +207,12 @@ fn validate_field(rule: &FieldRule, raw: Option<&str>) -> Result<Option<TypedInp
     }
 }
 
-fn check_string_constraints(rule: &FieldRule, val: &str, errors: &mut Vec<String>) {
+fn check_string_constraints(
+    rule: &FieldRule,
+    val: &str,
+    patterns: &HashMap<String, Regex>,
+    errors: &mut Vec<String>,
+) {
     let char_len = val.chars().count();
     if let Some(min_len) = rule.min_len {
         if char_len < min_len {
@@ -182,7 +231,7 @@ fn check_string_constraints(rule: &FieldRule, val: &str, errors: &mut Vec<String
         }
     }
     if let Some(pattern) = &rule.pattern {
-        if let Ok(re) = Regex::new(pattern) {
+        if let Some(re) = patterns.get(pattern) {
             if !re.is_match(val) {
                 errors.push(format!(
                     "{} must match {} regular expression",
@@ -262,5 +311,30 @@ mod tests {
         let body = err.to_nest_body();
         assert_eq!(body.status_code, 400);
         assert_eq!(body.error, "Bad Request");
+    }
+
+    #[test]
+    fn compiled_validation_enforces_precompiled_regex() {
+        let ir = ValidationIr {
+            params: vec![],
+            query: vec![FieldRule {
+                name: "code".into(),
+                field_type: FieldType::String,
+                required: true,
+                min: None,
+                max: None,
+                min_len: Some(3),
+                max_len: Some(12),
+                pattern: Some("^ORD-[0-9]+$".into()),
+                default_value: None,
+            }],
+        };
+        let compiled = CompiledValidation::compile(ir);
+        let mut q = HashMap::new();
+        q.insert("code".into(), "ORD-123".into());
+        assert!(validate_request_inputs_compiled(Some(&compiled), &HashMap::new(), &q).is_ok());
+
+        q.insert("code".into(), "bad!".into());
+        assert!(validate_request_inputs_compiled(Some(&compiled), &HashMap::new(), &q).is_err());
     }
 }

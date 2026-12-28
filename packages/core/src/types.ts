@@ -159,6 +159,7 @@ export type OffsetSpec =
     };
 
 export interface EdgeConfigJson {
+  instance_id?: string;
   listen_addr?: string;
   upstream_url?: string;
   manifest_path?: string;
@@ -172,12 +173,25 @@ export interface EdgeConfigJson {
     max_connections?: number;
     min_idle?: number;
     acquire_timeout_ms?: number;
+    ssl_mode?: "disable" | "require" | "verify-ca" | "verify-full";
+    ca_pem_path?: string;
   };
   cdc?: {
     enabled: boolean;
     dsn: string;
     publication_name?: string;
     slot_name?: string;
+    per_replica_slot?: boolean;
+    drop_slot_on_shutdown?: boolean;
+    ssl_mode?: "disable" | "require" | "verify-ca" | "verify-full";
+    ca_pem_path?: string;
+  };
+  redis?: {
+    url: string;
+    key_prefix?: string;
+    l2_cache_enabled?: boolean;
+    distributed_rate_limit?: boolean;
+    op_timeout_ms?: number;
   };
   auth?: {
     jwks_url?: string;
