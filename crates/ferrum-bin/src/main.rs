@@ -9,7 +9,7 @@ use ferrum_core::{EdgeConfig, FerrumManifest};
 use ferrum_pool::PgPool;
 use ferrum_proxy::{serve, AppState};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Parser)]
 #[command(
@@ -91,8 +91,17 @@ async fn main() -> Result<()> {
             if let Some(m) = &manifest {
                 edge_cfg.manifest_path = Some(m.to_string_lossy().into_owned());
             }
+            apply_env_overrides(&mut edge_cfg);
 
             let instance_id = edge_cfg.ensure_instance_id();
+            if edge_cfg
+                .redis
+                .as_ref()
+                .is_some_and(|r| !r.url.trim().is_empty())
+                && edge_cfg.ryow_secret.trim().is_empty()
+            {
+                warn!("Multi-replica Redis enabled without ryow_secret; set FERRUM_RYOW_SECRET to share signed X-Ferrum-RYOW header tokens across replicas");
+            }
             let loaded_manifest = load_manifest(edge_cfg.manifest_path.as_deref())?;
             let pool = match &edge_cfg.postgres {
                 Some(pg_cfg) if !pg_cfg.dsn.trim().is_empty() => Some(PgPool::from_config(pg_cfg)?),
@@ -139,6 +148,34 @@ async fn main() -> Result<()> {
                 handle.wait_shutdown().await;
             }
             Ok(())
+        }
+    }
+}
+
+fn apply_env_overrides(cfg: &mut EdgeConfig) {
+    if let Ok(v) = std::env::var("FERRUM_RYOW_SECRET") {
+        if !v.trim().is_empty() {
+            cfg.ryow_secret = v;
+        }
+    }
+    if let Ok(v) = std::env::var("FERRUM_POSTGRES_DSN") {
+        if !v.trim().is_empty() {
+            cfg.postgres.get_or_insert_with(Default::default).dsn = v;
+        }
+    }
+    if let Ok(v) = std::env::var("FERRUM_CDC_DSN") {
+        if !v.trim().is_empty() {
+            cfg.cdc.get_or_insert_with(Default::default).dsn = v;
+        }
+    }
+    if let Ok(v) = std::env::var("FERRUM_REDIS_URL") {
+        if !v.trim().is_empty() {
+            cfg.redis.get_or_insert_with(Default::default).url = v;
+        }
+    }
+    if let Ok(v) = std::env::var("FERRUM_JWT_SECRET") {
+        if !v.trim().is_empty() {
+            cfg.auth.hs256_secret = Some(v);
         }
     }
 }

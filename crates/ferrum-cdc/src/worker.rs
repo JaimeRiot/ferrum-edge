@@ -150,11 +150,11 @@ async fn ensure_publication_and_slot(cfg: &CdcConfig) -> Result<(), String> {
                 info!(publication = %cfg.publication_name, "Created PostgreSQL CDC publication");
             }
             Err(e) => {
-                // Multi-replica startup race: another replica may have created the publication simultaneously (42710)
-                let is_dup = e.code().map(|c| c.code() == "42710").unwrap_or(false)
-                    || e.to_string().contains("already exists");
-                if !is_dup {
-                    return Err(format!("failed to create publication: {e}"));
+                if !is_duplicate_pg_error(&e) {
+                    return Err(format!(
+                        "failed to create publication: {}",
+                        format_pg_err(&e)
+                    ));
                 }
             }
         }
@@ -180,15 +180,31 @@ async fn ensure_publication_and_slot(cfg: &CdcConfig) -> Result<(), String> {
                 info!(slot = %cfg.slot_name, "Created PostgreSQL logical replication slot");
             }
             Err(e) => {
-                let is_dup = e.code().map(|c| c.code() == "42710").unwrap_or(false)
-                    || e.to_string().contains("already exists");
-                if !is_dup {
-                    return Err(format!("failed to create logical replication slot: {e}"));
+                if !is_duplicate_pg_error(&e) {
+                    return Err(format!(
+                        "failed to create logical replication slot: {}",
+                        format_pg_err(&e)
+                    ));
                 }
             }
         }
     }
     Ok(())
+}
+
+fn is_duplicate_pg_error(e: &tokio_postgres::Error) -> bool {
+    e.code()
+        .map(|c| matches!(c.code(), "42710" | "23505"))
+        .unwrap_or(false)
+        || e.as_db_error()
+            .map(|d| d.message().contains("already exists"))
+            .unwrap_or(false)
+}
+
+fn format_pg_err(e: &tokio_postgres::Error) -> String {
+    e.as_db_error()
+        .map(|d| format!("{}: {}", d.code().code(), d.message()))
+        .unwrap_or_else(|| e.to_string())
 }
 
 async fn drop_replication_slot(cfg: &CdcConfig) -> Result<(), String> {

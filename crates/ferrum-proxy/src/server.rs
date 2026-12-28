@@ -131,20 +131,31 @@ pub async fn serve(state: Arc<AppState>, shutdown: CancellationToken) -> Result<
         })?;
     info!(addr = %state.config.listen_addr, upstream = %state.config.upstream_url, "FerrumEdge listening");
 
-    let drain_secs = state.config.shutdown_drain_secs;
-    axum::serve(
+    let drain_secs = state.config.shutdown_drain_secs.max(1);
+    let server_shutdown = shutdown.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown.cancelled().await;
+        server_shutdown.cancelled().await;
         info!(
             drain_secs,
             "Shutdown signal received; draining active connections"
         );
-    })
-    .await
-    .map_err(|e| FerrumError::Internal(format!("server error: {e}")))?;
+    });
+
+    tokio::select! {
+        res = server => {
+            res.map_err(|e| FerrumError::Internal(format!("server error: {e}")))?;
+        }
+        _ = async move {
+            shutdown.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(drain_secs)).await;
+        } => {
+            warn!(drain_secs, "Graceful drain timeout reached; forcing listener close");
+        }
+    }
 
     Ok(())
 }

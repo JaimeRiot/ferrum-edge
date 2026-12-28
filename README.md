@@ -218,7 +218,6 @@ Before sending production traffic to a compiled route, validate contract parity 
   "manifest_path": "./dist/ferrum.manifest.json",
   "cache_max_bytes": 268435456,
   "ryow_window_ms": 1500,
-  "ryow_secret": "${FERRUM_RYOW_SECRET}",
   "shutdown_drain_secs": 10,
   "postgres": {
     "dsn": "postgres://postgres:postgres@db.example.com:5432/app",
@@ -247,7 +246,7 @@ Before sending production traffic to a compiled route, validate contract parity 
 ```
 
 - **With Postgres CDC enabled:** set `wal_level = logical` on PostgreSQL so `pgoutput` invalidates affected tenant cache keys in real time even when external workers update rows.
-- **Multi-Replica GA Mode:** set `"cdc": { "per_replica_slot": true }` so each replica uses an isolated PostgreSQL-safe replication slot (dropped cleanly on `SIGTERM`), share `"ryow_secret"`, and optionally add `"redis"` for shared L2 cache (versioned by table/tenant epochs), cross-replica Pub/Sub L1 invalidation, automatic cross-replica RYOW, and distributed GCRA rate limiting with safe local fallback if Redis drops.
+- **Multi-Replica GA Mode:** set `"cdc": { "per_replica_slot": true }` so each replica uses an isolated PostgreSQL-safe replication slot (dropped cleanly on `SIGTERM`), pass secrets via environment (`FERRUM_RYOW_SECRET`, `FERRUM_POSTGRES_DSN`, `FERRUM_CDC_DSN`, `FERRUM_REDIS_URL`, `FERRUM_JWT_SECRET`), and add `"redis"` for shared L2 cache (versioned by table/tenant epochs), cross-replica Pub/Sub L1 invalidation, automatic cross-replica RYOW, and distributed GCRA rate limiting with safe local fallback if Redis drops.
 - **Without CDC:** set `"cdc": { "enabled": false }` and rely on `@EdgeInvalidate([...])` + `ttlMs`/`swrMs`—zero Postgres WAL configuration needed.
 - **Observability:** `GET /_ferrum/health` (JSON status including `dbConnected`, `cdcConnected`, `redisConnected`, `instanceId`) and `GET /_ferrum/metrics` (Prometheus exposition), plus atomic manifest reload via `SIGHUP` and graceful drain on `SIGTERM`.
 
