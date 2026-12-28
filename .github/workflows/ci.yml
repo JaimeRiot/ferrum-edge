@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   workflow_call:
 
 jobs:
@@ -32,9 +33,49 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm -r --filter './packages/*' --filter '!./packages/platforms/*' test
 
-  build-darwin:
+  build-linux-x64:
     needs: [rust-test, node-test]
-    runs-on: macos-14
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - run: cargo build --release --target x86_64-unknown-linux-gnu -p ferrum-bin
+      - run: node scripts/stage-platform-pkg.mjs linux-x64-gnu target/x86_64-unknown-linux-gnu/release/ferrum-edge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrum-bin-linux-x64-gnu
+          path: packages/platforms/linux-x64-gnu/bin/ferrum-edge
+
+  integration-test:
+    needs: [node-test, build-linux-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/download-artifact@v4
+        with:
+          name: ferrum-bin-linux-x64-gnu
+          path: downloaded-linux-bin
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: |
+          chmod +x downloaded-linux-bin/ferrum-edge
+          node scripts/stage-platform-pkg.mjs linux-x64-gnu downloaded-linux-bin/ferrum-edge
+      - name: Run live PostgreSQL 16 + TLS + JWKS + Redis Multi-Replica E2E suite
+        env:
+          FERRUM_BIN_PATH: ${{ github.workspace }}/packages/platforms/linux-x64-gnu/bin/ferrum-edge
+        run: pnpm --filter @ferrum-edge/integration-tests test
+
+  build-darwin:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [rust-test, node-test]
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,16 +96,12 @@ jobs:
           path: packages/platforms/darwin-x64/bin/ferrum-edge
 
   build-binaries:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [rust-test, node-test]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - id: linux-x64-gnu
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            bin: ferrum-edge
-            use_zig: false
           - id: linux-x64-musl
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -93,6 +130,8 @@ jobs:
           targets: ${{ matrix.target }}
       - if: matrix.use_zig
         uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
       - if: matrix.use_zig
         run: cargo install cargo-zigbuild --locked
       - if: matrix.use_zig
@@ -104,27 +143,3 @@ jobs:
         with:
           name: ferrum-bin-${{ matrix.id }}
           path: packages/platforms/${{ matrix.id }}/bin/${{ matrix.bin }}
-
-  integration-test:
-    needs: [node-test, build-binaries]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: actions/download-artifact@v4
-        with:
-          name: ferrum-bin-linux-x64-gnu
-          path: downloaded-linux-bin
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: |
-          chmod +x downloaded-linux-bin/ferrum-edge
-          node scripts/stage-platform-pkg.mjs linux-x64-gnu downloaded-linux-bin/ferrum-edge
-      - name: Run live PostgreSQL 16 + TLS + JWKS + Redis Multi-Replica E2E suite
-        env:
-          FERRUM_BIN_PATH: ${{ github.workspace }}/packages/platforms/linux-x64-gnu/bin/ferrum-edge
-        run: pnpm --filter @ferrum-edge/integration-tests test
